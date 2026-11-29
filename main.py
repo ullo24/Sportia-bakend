@@ -2993,7 +2993,7 @@ async def get_tickets(day: str):
         def is_cl(p):
             return p.get("league") == "Champions League"
 # === SAFE (cascade) ===
-        safe, safe_quality = _build_safe_ticket_cascade(all_picks)
+        safe = _build_safe_ticket_cascade(all_picks)
         safe_ids = {p["match_id"] for p in safe}
 # === MEDIUM SHORT (uniquement non-fallback) ===
         medium_short_pool = [p for p in all_picks if p["match_id"] not in safe_ids]
@@ -3080,8 +3080,7 @@ async def get_tickets(day: str):
         risky = enrich(risky)
         return {
             "date": day,
-            "safe":         {"name": "Ticket Safe", "quality": safe_quality, **_summarize_ticket(safe)},
-            "medium":       {"name": "Ticket Medium Short", **_summarize_ticket(medium_short)},
+            "safe":         {"name": "Ticket Safe", **_summarize_ticket(safe)},            "medium":       {"name": "Ticket Medium Short", **_summarize_ticket(medium_short)},
             "medium_short": {"name": "Ticket Medium Short", **_summarize_ticket(medium_short)},
             "medium_long":  {"name": "Ticket Medium Long",  **_summarize_ticket(medium_long)},
             "risky":        {"name": "Ticket Risky",        **_summarize_ticket(risky)},
