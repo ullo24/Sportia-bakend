@@ -2267,17 +2267,17 @@ def _effective_proba(p):
         proba *= 0.80
     return proba
     
-def _build_safe_ticket(all_picks, min_cote=2.00, max_cote=2.50,
-                       min_pick_cote=1.30, min_proba_levels=None):
+def _build_safe_ticket(all_picks, min_cote=1.50, max_cote=1.60,
+                       min_pick_cote=1.10, max_pick_cote=1.80,
+                       min_proba_levels=None):
     """
-    Safe ticket avec niveaux de proba paramétrables.
-    min_proba_levels : liste de seuils à essayer (default: [0.72, 0.68, 0.65, 0.62])
+    Safe ticket : maximise la joint_prob sur une fenêtre donnée.
+    Pénalise les fallbacks de 20%.
     """
     from itertools import combinations
 
     if min_proba_levels is None:
         min_proba_levels = [0.72, 0.68, 0.65, 0.62]
-        from itertools import combinations
 
     def _eff(p):
         proba = p.get("proba", 0)
@@ -2291,20 +2291,20 @@ def _build_safe_ticket(all_picks, min_cote=2.00, max_cote=2.50,
             p for p in all_picks
             if p["market"] in _SAFE_MARKETS
             and _eff(p) >= min_proba_safe
-            and min_pick_cote <= p["cote"] <= 2.10
+            and min_pick_cote <= p["cote"] <= max_pick_cote
         ]
         for p in all_picks:
             if (p["market"] in ("1", "2")
                 and _eff(p) >= min_proba_safe + 0.06
-                and min_pick_cote <= p["cote"] <= 2.10):
+                and min_pick_cote <= p["cote"] <= max_pick_cote):
                 temp.append(p)
-        if len(temp) >= 4:
+        if len(temp) >= 2:
             candidates = temp
             break
         if len(temp) > len(candidates):
             candidates = temp
 
-    if len(candidates) < 2:
+    if len(candidates) < 1:
         return []
 
     by_match = {}
@@ -2314,7 +2314,7 @@ def _build_safe_ticket(all_picks, min_cote=2.00, max_cote=2.50,
             by_match[mid] = p
     candidates = list(by_match.values())
 
-    if len(candidates) < 2:
+    if len(candidates) < 1:
         return []
 
     candidates.sort(key=lambda p: -_eff(p))
@@ -2323,7 +2323,7 @@ def _build_safe_ticket(all_picks, min_cote=2.00, max_cote=2.50,
     best_combo = None
     best_joint = 0.0
 
-    for n in [4, 3, 2]:
+    for n in [3, 2]:
         if n > len(candidates):
             continue
         for combo in combinations(candidates, n):
@@ -2348,47 +2348,48 @@ def _build_safe_ticket(all_picks, min_cote=2.00, max_cote=2.50,
                 best_combo = list(combo)
 
     if not best_combo and candidates:
-        top2 = candidates[:2]
-        if len(top2) == 2:
-            return top2
+        return [candidates[0]]
     return best_combo or []
-
 
 
 def _build_safe_ticket_cascade(all_picks):
     """
-    Construit un safe en cascade. Retourne (picks, quality_label).
-    Qualité : premium > standard > light > minimal > single > none
+    Safe en cascade : garantit un ticket chaque jour.
+    Cibles : 1.50-1.60 (premium) → 1.35-1.75 (minimal)
     """
     levels = [
-        # (min_cote, max_cote, min_pick_cote, min_proba_levels, label)
-        (2.00, 2.50, 1.30, [0.72, 0.68, 0.65, 0.62], "premium"),
-        (1.85, 2.60, 1.20, [0.68, 0.64, 0.60, 0.56], "standard"),
-        (1.70, 2.80, 1.15, [0.62, 0.58, 0.54, 0.50], "light"),
-        (1.50, 3.00, 1.10, [0.58, 0.54, 0.50, 0.46], "minimal"),
+        # (min_cote, max_cote, min_pick_cote, max_pick_cote, proba_levels)
+        (1.50, 1.60, 1.10, 1.80, [0.72, 0.68, 0.65, 0.62]),  # Niveau 1 : premium
+        (1.45, 1.65, 1.08, 1.85, [0.68, 0.64, 0.60, 0.56]),  # Niveau 2 : standard
+        (1.40, 1.70, 1.05, 1.90, [0.62, 0.58, 0.54, 0.50]),  # Niveau 3 : light
+        (1.35, 1.80, 1.03, 1.95, [0.58, 0.54, 0.50, 0.46]),  # Niveau 4 : minimal
     ]
     
-    for min_cote, max_cote, min_pick_cote, proba_levels, label in levels:
+    for idx, (min_cote, max_cote, min_pick_cote, max_pick_cote, proba_levels) in enumerate(levels):
         picks = _build_safe_ticket(
             all_picks,
             min_cote=min_cote,
             max_cote=max_cote,
             min_pick_cote=min_pick_cote,
+            max_pick_cote=max_pick_cote,
             min_proba_levels=proba_levels,
         )
-        if picks and len(picks) >= 2:
-            return picks, label
+        if picks and len(picks) >= 1:
+            print(f"Safe niveau {idx+1} : {len(picks)} picks, cote {_calc_total_cote(picks)}")
+            return picks
     
-    # Fallback ultime : single best pick (1 seul pick)
+    # Fallback ultime : 1 seul pick avec la meilleure proba
     if all_picks:
         safe_market_picks = [p for p in all_picks if p["market"] in _SAFE_MARKETS]
         if not safe_market_picks:
-            safe_market_picks = all_picks  # accepter n'importe quel marché
+            safe_market_picks = all_picks
         best = max(safe_market_picks, key=lambda p: _effective_proba(p))
         if _effective_proba(best) >= 0.55:
-            return [best], "single"
+            print(f"Safe single : {best['market']} (cote {best['cote']})")
+            return [best]
     
-    return [], "none"    
+    return []
+
 def _build_value_safe_ticket(all_picks, min_value=1.03, min_n=2, max_n=4, max_cote=4.00):
     """
     Construit un safe basé UNIQUEMENT sur des value bets réels.
@@ -2998,14 +2999,14 @@ async def get_tickets(day: str):
         medium_short_pool = [p for p in all_picks if p["match_id"] not in safe_ids]
         medium_short = _build_ticket_optimized(
             medium_short_pool,
-            target_cote=10.0,
-            min_n=3, max_n=5,
-            min_proba=0.58,
-            max_per_market=1,
+            target_cote=2.75,
+            min_n=2, max_n=4,
+            min_proba=0.55,
+            max_per_market=2,
             max_per_group=2,
             max_per_league=2,
-            min_cote=5.0,
-            max_cote=12.0,
+            min_cote=2.0,
+            max_cote=3.5,
         ) or []
         medium_short_ids = {p["match_id"] for p in medium_short}
 # === MEDIUM LONG ===
@@ -3016,16 +3017,16 @@ async def get_tickets(day: str):
         ]
         medium_long = _build_ticket_optimized(
             medium_long_pool,
-            target_cote=20.0,
-            min_n=4, max_n=7,
-            min_proba=0.52,
+            target_cote=4.25,
+            min_n=3, max_n=5,
+            min_proba=0.50,
             max_per_market=2,
             max_per_group=3,
             max_per_league=3,
-            max_cote=30.0,
+            min_cote=3.0,
+            max_cote=5.5,
         ) or []
         medium_long_ids = {p["match_id"] for p in medium_long}
-
         # === RISKY ===
         risky_pool = [
             p for p in all_picks
@@ -3035,18 +3036,18 @@ async def get_tickets(day: str):
         ]
 
         risky_distinct = len(set(p["match_id"] for p in risky_pool))
-        if risky_distinct >= 5:
-            effective_min_n = min(7, risky_distinct)
+        if risky_distinct >= 4:
+            effective_min_n = min(4, risky_distinct)
             risky = _build_ticket_optimized(
                 risky_pool,
-                target_cote=100.0,
-                min_n=effective_min_n, max_n=9,
+                target_cote=8.0,
+                min_n=effective_min_n, max_n=6,
                 min_proba=0.45,
-                max_per_market=3,
-                max_per_group=4,
-                max_per_league=4,
-                min_cote=50.0,
-                max_cote=150.0,
+                max_per_market=2,
+                max_per_group=3,
+                max_per_league=3,
+                min_cote=6.0,
+                max_cote=10.0,
             ) or []
         else:
             risky = []        
