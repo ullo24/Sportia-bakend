@@ -181,6 +181,35 @@ LEAGUE_TOP_N = {
     "PL": 5, "PD": 4, "FL1": 4, "DED": 4, "BL1": 5, "PPL": 4,
     "BSA": 5,
 }
+
+# ===== LIGUES PRIORITAIRES POUR LES TICKETS =====
+PRIORITY_LEAGUES = {
+    # 5 grands
+    "Premier League", "La Liga", "Serie A", "Bundesliga", "Ligue 1",
+    # Coupe d'Europe
+    "Champions League",
+    # Autres ligues prioritaires
+    "Eredivisie", "Saudi Pro League",
+}
+
+
+def _split_picks_by_priority(all_picks, min_priority_matches=5):
+    """
+    Si les ligues prioritaires ont assez de matchs, on les garde seuls.
+    Sinon, on inclut les autres championnats (fallback).
+    """
+    priority = [p for p in all_picks if p.get("league") in PRIORITY_LEAGUES]
+    other = [p for p in all_picks if p.get("league") not in PRIORITY_LEAGUES]
+
+    priority_matches = len(set(p["match_id"] for p in priority))
+    other_matches = len(set(p["match_id"] for p in other))
+
+    if priority_matches >= min_priority_matches:
+        print(f"Priority only : {priority_matches} matchs prioritaires")
+        return priority
+
+    print(f"Priority + fallback : {priority_matches} priority + {other_matches} autres")
+    return priority + other
 # Top teams hardcodés pour les ligues sans standings football-data.org
 TOP_TEAMS_HARDCODED = {
     "SAU": ["Al Hilal", "Al Ittihad", "Al Nassr", "Al Ahli", "Al Shabab"],
@@ -1972,7 +2001,8 @@ _MARKET_GROUP = {
     "-2.5": "under", "-3.5": "under", "-4.5": "under",
     "BTTS": "btts", "BTTS+2.5": "btts", "BTTS-3.5": "btts",
     "1MT": "first_half",
-}
+    "WIN_MT_D": "home",
+    "WIN_MT_E": "away",}
 
 
 def _calc_total_cote(picks):
@@ -1980,8 +2010,37 @@ def _calc_total_cote(picks):
     for p in picks:
         c *= p["cote"]
     return round(c, 2)
+    
+def _team_wins_at_least_one_half(home_xg: float, away_xg: float, max_goals: int = 10):
+    """
+    Calcule P(équipe domicile gagne au moins une MT) et P(équipe extérieur gagne au moins une MT).
+    Suppose que les buts sont indépendants entre MT1 (45%) et MT2 (55%).
+    """
+    h1 = home_xg * 0.45
+    a1 = away_xg * 0.45
+    h2 = home_xg * 0.55
+    a2 = away_xg * 0.55
 
+    def prob_team_wins(xg_team: float, xg_opp: float) -> float:
+        """P(team marque strictement plus que opp sur une MT)."""
+        p = 0.0
+        for h in range(max_goals + 1):
+            for a in range(max_goals + 1):
+                if h > a:
+                    p += poisson_prob(h, xg_team) * poisson_prob(a, xg_opp)
+        return p
 
+    # P(gagne MT1) et P(gagne MT2)
+    p_home_h1 = prob_team_wins(h1, a1)
+    p_home_h2 = prob_team_wins(h2, a2)
+    p_away_h1 = prob_team_wins(a1, h1)
+    p_away_h2 = prob_team_wins(a2, h2)
+
+    # P(gagne au moins une MT) = 1 - P(ne gagne aucune MT)
+    p_home = 1 - (1 - p_home_h1) * (1 - p_home_h2)
+    p_away = 1 - (1 - p_away_h1) * (1 - p_away_h2)
+
+    return round(p_home, 3), round(p_away, 3)
 def _all_picks_for_match(m):
     """Un pick par marché, filtres assouplis pour ne rater aucun match."""
     markets = [
@@ -2010,7 +2069,16 @@ def _all_picks_for_match(m):
         ("H+1 E", m.get("handicap_away_plus1"), "Handicap +1 Exterieur"),
         ("Dom. marque", m.get("home_scores"), "Domicile marque"),
         ("Ext. marque", m.get("away_scores"), "Exterieur marque"),
+        
     ]
+    
+    # 👇 AJOUT : une équipe gagne au moins une MT
+    home_xg_val = m.get("home_xg") or 0
+    away_xg_val = m.get("away_xg") or 0
+    if home_xg_val > 0 and away_xg_val > 0:
+        p_home_mt, p_away_mt = _team_wins_at_least_one_half(home_xg_val, away_xg_val)
+        markets.append(("WIN_MT_D", p_home_mt, f"{m['home']} gagne au moins une MT"))
+        markets.append(("WIN_MT_E", p_away_mt, f"{m['away']} gagne au moins une MT"))    
     picks = []
     for label, prob, desc in markets:
         if prob is None:
@@ -2035,6 +2103,26 @@ def _all_picks_for_match(m):
             "is_fallback": m.get("is_fallback", 0),
         })
     return picks
+
+def _win_at_least_one_half(home_xg: float, away_xg: float, max_goals: int = 8) -> float:
+    """
+    P(au moins une mi-temps a un vainqueur) = 1 - P(0-0 ou nul dans les 2 MT)
+    Suppose que les buts sont indépendants entre MT 1 (45%) et MT 2 (55%).
+    """
+    h1 = home_xg * 0.45
+    a1 = away_xg * 0.45
+    h2 = home_xg * 0.55
+    a2 = away_xg * 0.55
+
+    def prob_draw_half(xg_h, xg_a):
+        p = 0.0
+        for k in range(max_goals + 1):
+            p += poisson_prob(k, xg_h) * poisson_prob(k, xg_a)
+        return p
+
+    p_draw_1h = prob_draw_half(h1, a1)
+    p_draw_2h = prob_draw_half(h2, a2)
+    return round(1 - p_draw_1h * p_draw_2h, 3)
 
 def _build_ticket_optimized(pool, target_cote, min_n, max_n,
                              min_proba=0.50, max_per_market=2,
@@ -2116,15 +2204,18 @@ def _build_ticket_optimized(pool, target_cote, min_n, max_n,
 # ===== TICKET SAFE OPTIMISÉ (max joint prob) =====
 
 _SAFE_MARKETS = {
-    "BTTS",                    # Les 2 équipes marquent
-    "+1.5", "+2.5",            # Over 1.5 / 2.5 buts
-    "-3.5",                    # Under 3.5 buts
-    "1MT",                     # But en 1ère mi-temps
-    "H+1 D", "H+1 E",          # Handicap +1
-    "H-1 D", "H-1 E",          # Handicap -1
-    "1X", "12", "X2",          # Double chance
+    # Marchés des buts (over/under + BTTS)
+    "+0.5", "+1.5", "+2.5", "+3.5",
+    "-2.5", "-3.5", "-4.5",
+    "BTTS", "BTTS+2.5", "BTTS-3.5",
+    "Dom. marque", "Ext. marque",
+    # But en 1ère mi-temps
+    "1MT",
+    # Une équipe gagne au moins une MT (nouveau)
+    "WIN_MT_D", "WIN_MT_E",
+    # Doubles chances
+    "1X", "12", "X2",
 }
-
 async def fetch_and_store_odds(day: str):
     """Récupère les cotes The Odds API pour les matchs du jour et les stocke."""
     if not ODDS_API_KEY:
@@ -2985,6 +3076,12 @@ async def get_tickets(day: str):
                 all_picks.extend(_all_picks_for_match(m))
             except Exception as e:
                 print(f"Erreur picks match {m.get('id')}: {e}")
+
+        if not all_picks:
+            return {"error": "Aucun pick disponible", "date": day}
+
+                # === Priorité ligues ===
+        all_picks = _split_picks_by_priority(all_picks)
 
         if not all_picks:
             return {"error": "Aucun pick disponible", "date": day}
