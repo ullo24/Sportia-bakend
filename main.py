@@ -2205,8 +2205,8 @@ def _build_ticket_optimized(pool, target_cote, min_n, max_n,
 
 _SAFE_MARKETS = {
     # Marchés des buts (over/under + BTTS)
-    "+0.5", "+1.5", "+2.5", "+3.5",
-    "-2.5", "-3.5", "-4.5",
+    "+1.5", "+2.5",
+    "-3.5", "-4.5",
     "BTTS", "BTTS+2.5", "BTTS-3.5",
     "Dom. marque", "Ext. marque",
     # But en 1ère mi-temps
