@@ -832,11 +832,17 @@ def generate_analysis(match: dict) -> str:
     home = match["home"]
     away = match["away"]
     league = match["league"]
-    hw, d, aw = match["home_win"], match["draw"], match["away_win"]
-    over_15, over_25, under_35 = match["over_15"], match["over_25"], match["under_35"]
-    btts, fh = match["btts_yes"], match["first_half_goal"]
-    hxg, axg, total_xg = match["home_xg"], match["away_xg"], match["total_xg"]
-
+    hw = match.get("home_win") or 0.33
+    d = match.get("draw") or 0.34
+    aw = match.get("away_win") or 0.33
+    over_15 = match.get("over_15") or 0.5
+    over_25 = match.get("over_25") or 0.5
+    under_35 = match.get("under_35") or 0.5
+    btts = match.get("btts_yes") or 0.5
+    fh = match.get("first_half_goal") or 0.5
+    hxg = match.get("home_xg") or 0.0
+    axg = match.get("away_xg") or 0.0
+    total_xg = match.get("total_xg") or 0.0
     markets = {
         "Victoire " + home: hw, "Match nul": d, "Victoire " + away: aw,
         "+1.5 buts": over_15, "+2.5 buts": over_25, "-3.5 buts": under_35,
@@ -1284,33 +1290,6 @@ def convert_zafronix_to_internal(events: list, league_code: str, league_name: st
             print(f"Erreur conversion Zafronix {ev.get('id')}: {e}")
     return converted
 
-async def fetch_bbs_matches(league_code: str, date_from: str, date_to: str):
-    if not BBS_API_KEY:
-        return []
-    cache_key = f"bbs:matches:{league_code}:{date_from}:{date_to}"
-    cached = cache_get(cache_key)
-    if cached is not None:
-        return cached
-    url = f"{BBS_BASE_URL}/v1/matches"
-    headers = {"Authorization": f"Bearer {BBS_API_KEY}"}
-    params = {
-        "sport": "football", "league": league_code,
-        "date_from": date_from, "date_to": date_to,
-    }
-    try:
-        async with httpx.AsyncClient(timeout=20) as client:
-            r = await client.get(url, headers=headers, params=params)
-            if r.status_code != 200:
-                print(f"BBS {league_code}: HTTP {r.status_code}")
-                return []
-            data = r.json()
-            matches = data.get("data", [])
-            if matches:
-                cache_set(cache_key, matches, ttl_hours=6)
-            return matches
-    except Exception as e:
-        print(f"Exception BBS {league_code}: {e}")
-        return []
 
 # ===== BZZOIRO XG IMPORT =====
 _TEAM_ALIASES = {}  # Vide pour l'instant, le fuzzy matching fait le travail
@@ -1378,46 +1357,6 @@ def _best_match(target_home: str, target_away: str, events: list, threshold: flo
         return best_event_id
     return None
 
-async def find_bzzoiro_event_id(home_team: str, away_team: str, match_date: str):
-    """
-    Cherche l'event_id Bzzoiro correspondant à un match interne.
-    Utilise team_name pour réduire la recherche, puis matche sur les 2 équipes.
-    """
-    if not BZZOIRO_API_KEY:
-        return None
-
-    headers = {"Authorization": f"Token {BZZOIRO_API_KEY}"}
-    # On cherche les événements du jour du match (fenêtre de 1 jour)
-    params = {
-        "team_name": home_team,
-        "date_from": match_date,
-        "date_to": match_date,
-        "limit": 50,
-    }
-
-    try:
-        async with httpx.AsyncClient(timeout=15) as client:
-            r = await client.get(f"{BZZOIRO_BASE_URL}/events/", headers=headers, params=params)
-            if r.status_code != 200:
-                print(f"Bzzoiro search: HTTP {r.status_code}")
-                return None
-            data = r.json()
-            results = data.get("results", [])
-            home_norm = _normalize_team(home_team)
-            away_norm = _normalize_team(away_team)
-
-            for ev in results:
-                ev_home = _normalize_team(ev.get("home_team", ""))
-                ev_away = _normalize_team(ev.get("away_team", ""))
-                if ev_home == home_norm and ev_away == away_norm:
-                    return ev.get("id")
-                # Tentative inverse (parfois home/away sont inversés)
-                if ev_home == away_norm and ev_away == home_norm:
-                    return ev.get("id")
-            return None
-    except Exception as e:
-        print(f"Exception Bzzoiro search {home_team}-{away_team}: {e}")
-        return None
 
 
 async def fetch_bzzoiro_xg(event_id: int):
@@ -1445,6 +1384,7 @@ async def fetch_bzzoiro_xg(event_id: int):
         return None, None
 
 async def daily_pipeline():
+    _H2H_CACHE.clear()
     global _PIPELINE_RUNNING
     if _PIPELINE_RUNNING:
         print("=== Pipeline deja en cours, SKIP ===")
@@ -2041,6 +1981,78 @@ def _team_wins_at_least_one_half(home_xg: float, away_xg: float, max_goals: int 
     p_away = 1 - (1 - p_away_h1) * (1 - p_away_h2)
 
     return round(p_home, 3), round(p_away, 3)
+
+# Cache mémoire pour la forme (évite de recalculer pour la même équipe)
+_FORM_CACHE = {}
+_H2H_CACHE = {}
+
+def _get_team_form(team_name: str, before_kickoff: str) -> str:
+    """Récupère la forme d'une équipe, avec cache mémoire (24h)."""
+    key = (team_name, before_kickoff[:10])  # clé = équipe + jour du match
+    
+    if key in _FORM_CACHE:
+        return _FORM_CACHE[key]
+    
+    try:
+        stats = compute_stats_from_history(team_name, before_date=before_kickoff)
+        form = stats["form"] if stats else ""
+    except Exception:
+        form = ""
+    
+    _FORM_CACHE[key] = form
+    return form
+
+
+
+def _get_h2h(team_a: str, team_b: str, before_kickoff: str, limit: int = 5) -> dict:
+    key = (tuple(sorted([team_a, team_b])), before_kickoff[:10])
+    if key in _H2H_CACHE:
+        return _H2H_CACHE[key]
+    try:
+        conn = db(); c = conn.cursor()
+        c.execute("""
+            SELECT home, away, home_goals, away_goals
+            FROM matches
+            WHERE ((home = %s AND away = %s) OR (home = %s AND away = %s))
+              AND status = 'FINISHED' AND home_goals IS NOT NULL
+              AND kickoff < %s
+            ORDER BY kickoff DESC LIMIT %s
+        """, (team_a, team_b, team_b, team_a, before_kickoff, limit))
+        rows = c.fetchall(); c.close(); conn.close()
+    except Exception:
+        rows = []
+    
+    a_wins = draws = b_wins = 0
+    for r in rows:
+        if r["home"] == team_a:
+            if r["home_goals"] > r["away_goals"]: a_wins += 1
+            elif r["home_goals"] == r["away_goals"]: draws += 1
+            else: b_wins += 1
+        else:
+            if r["away_goals"] > r["home_goals"]: a_wins += 1
+            elif r["away_goals"] == r["home_goals"]: draws += 1
+            else: b_wins += 1
+    
+    result = {"a_wins": a_wins, "draws": draws, "b_wins": b_wins, "total": len(rows)}
+    _H2H_CACHE[key] = result
+    return result
+
+
+def _h2h_bonus(h2h: dict, is_home, market: str) -> float:
+    if not h2h or h2h["total"] < 3:
+        return 0
+    total = h2h["total"]
+    a_rate = h2h["a_wins"] / total
+    b_rate = h2h["b_wins"] / total
+    
+    if is_home is True:
+        if market in ("1", "DNB D", "WIN_MT_D"):
+            return 0.03 if a_rate >= 0.6 else (-0.04 if b_rate >= 0.6 else 0)
+    if is_home is False:
+        if market in ("2", "DNB E", "WIN_MT_E"):
+            return 0.03 if b_rate >= 0.6 else (-0.04 if a_rate >= 0.6 else 0)
+    return 0
+    
 def _all_picks_for_match(m):
     """Un pick par marché, filtres assouplis pour ne rater aucun match."""
     markets = [
@@ -2078,51 +2090,88 @@ def _all_picks_for_match(m):
     if home_xg_val > 0 and away_xg_val > 0:
         p_home_mt, p_away_mt = _team_wins_at_least_one_half(home_xg_val, away_xg_val)
         markets.append(("WIN_MT_D", p_home_mt, f"{m['home']} gagne au moins une MT"))
-        markets.append(("WIN_MT_E", p_away_mt, f"{m['away']} gagne au moins une MT"))    
+        markets.append(("WIN_MT_E", p_away_mt, f"{m['away']} gagne au moins une MT"))
+
+               
+    form_home = _get_team_form(m["home"], m["kickoff"])
+    form_away = _get_team_form(m["away"], m["kickoff"])
+    h2h = _get_h2h(m["home"], m["away"], m["kickoff"], limit=5)
+
+    
+    def _form_bonus(form_str, is_home_pick, market):
+        if not form_str:
+            return 0
+        wins = form_str.upper().count('W')
+        losses = form_str.upper().count('L')
+        
+        # Marchés home
+        if is_home_pick is True:
+            if market in ("1", "DNB D", "WIN_MT_D", "Dom. marque"):
+                return 0.03 if wins >= 3 else (-0.05 if losses >= 3 else 0)
+            if market in ("H-1 D", "H+1 D"):
+                return 0.02 if wins >= 3 else (-0.03 if losses >= 3 else 0)
+        
+        # Marchés away
+        if is_home_pick is False:
+            if market in ("2", "DNB E", "WIN_MT_E", "Ext. marque"):
+                return 0.03 if wins >= 3 else (-0.05 if losses >= 3 else 0)
+            if market in ("H-1 E", "H+1 E"):
+                return 0.02 if wins >= 3 else (-0.03 if losses >= 3 else 0)
+        
+        # Marchés neutres (BTTS, over/under, 1X, etc.) : bonus modéré si en forme
+        if market in ("BTTS", "+1.5", "+2.5", "1MT"):
+            return 0.015 if wins >= 3 else 0
+        
+        return 0
+
     picks = []
+    HOME_LABELS = {"1", "DNB D", "WIN_MT_D", "Dom. marque", "H-1 D", "H+1 D"}
+    AWAY_LABELS = {"2", "DNB E", "WIN_MT_E", "Ext. marque", "H-1 E", "H+1 E"}
+
     for label, prob, desc in markets:
         if prob is None:
             continue
-        
-        # 👈 LE FILTRE EST MAINTENANT TRÈS LARGE (de 10% à 99%)
         if prob < 0.10 or prob > 0.99:
             continue
-            
         cote = 1.0 / prob
         if cote < 1.01 or cote > 5.00:
             continue
-            
+
+        # 1. Classifier le pick (home / away / neutre)
+        if label in HOME_LABELS:
+            is_home, form_str = True, form_home
+        elif label in AWAY_LABELS:
+            is_home, form_str = False, form_away
+        else:
+            is_home, form_str = None, (form_home + form_away)
+
+        # 2. Calculer tous les bonus (ordre correct)
+        form_bonus = _form_bonus(form_str, is_home, label)
+        h2h_b = _h2h_bonus(h2h, is_home, label)
+
+        btts_boost = 0
+        if label == "BTTS":
+            home_scores_val = m.get("home_scores") or 0
+            away_scores_val = m.get("away_scores") or 0
+            if home_scores_val >= 0.80 and away_scores_val >= 0.80:
+                btts_boost = 0.05
+
+        # 3. UNE SEULE assignation, avec tous les bonus
+        prob_for_tri = min(0.99, prob + form_bonus + h2h_b + btts_boost)
+
         picks.append({
             "match_id": m["id"], "home": m["home"], "away": m["away"],
             "league": m["league"], "kickoff": m["kickoff"],
             "home_logo": m["home_logo"], "away_logo": m["away_logo"],
             "market": label, "description": desc,
-            "proba": round(prob, 4), "cote": round(cote, 2),
+            "proba": round(prob, 4),
+            "proba_tri": round(prob_for_tri, 4),
+            "cote": round(cote, 2),
             "group": _MARKET_GROUP.get(label, "other"),
             "confidence": m.get("confidence") or 0.5,
             "is_fallback": m.get("is_fallback", 0),
         })
     return picks
-
-def _win_at_least_one_half(home_xg: float, away_xg: float, max_goals: int = 8) -> float:
-    """
-    P(au moins une mi-temps a un vainqueur) = 1 - P(0-0 ou nul dans les 2 MT)
-    Suppose que les buts sont indépendants entre MT 1 (45%) et MT 2 (55%).
-    """
-    h1 = home_xg * 0.45
-    a1 = away_xg * 0.45
-    h2 = home_xg * 0.55
-    a2 = away_xg * 0.55
-
-    def prob_draw_half(xg_h, xg_a):
-        p = 0.0
-        for k in range(max_goals + 1):
-            p += poisson_prob(k, xg_h) * poisson_prob(k, xg_a)
-        return p
-
-    p_draw_1h = prob_draw_half(h1, a1)
-    p_draw_2h = prob_draw_half(h2, a2)
-    return round(1 - p_draw_1h * p_draw_2h, 3)
 
 def _build_ticket_optimized(pool, target_cote, min_n, max_n,
                              min_proba=0.50, max_per_market=2,
@@ -2133,11 +2182,10 @@ def _build_ticket_optimized(pool, target_cote, min_n, max_n,
 
     filtered = [p for p in pool if p["proba"] >= min_proba or p.get("league") == "Champions League"]
     
-    if len(filtered) < min_n:
-        filtered = sorted(pool, key=lambda p: -p["proba"])[:max(max_n * 3, 15)]
+    # Pas de fallback : si pas assez de picks de qualité, on retourne vide
     if len(filtered) < min_n:
         return []
-
+        
     best_combo = None
     best_diff = float('inf')
 
@@ -2150,7 +2198,7 @@ def _build_ticket_optimized(pool, target_cote, min_n, max_n,
                 p.get("is_fallback", 0),
                 p.get("league") != "Champions League",
                 abs(p["cote"] - ideal_per_pick),
-                -p["proba"],
+                -p.get("proba_tri", p.get("proba", 0)),
             )
         )
         
@@ -2216,139 +2264,6 @@ _SAFE_MARKETS = {
     # Doubles chances
     "1X", "12", "X2",
 }
-async def fetch_and_store_odds(day: str):
-    """Récupère les cotes The Odds API pour les matchs du jour et les stocke."""
-    if not ODDS_API_KEY:
-        print("ODDS_API_KEY non définie, skip odds")
-        return 0
-
-    # Récupérer les matchs du jour + leurs ligues
-    conn = db(); c = conn.cursor()
-    c.execute(
-        "SELECT id, league, home, away FROM matches "
-        "WHERE SUBSTRING(kickoff, 1, 10) = %s AND status IN ('SCHEDULED','TIMED')",
-        (day,)
-    )
-    matches = c.fetchall()
-    c.close(); conn.close()
-
-    if not matches:
-        return 0
-
-    # Grouper par sport_key
-    by_sport = {}
-    for m in matches:
-        sport_key = ODDS_SPORT_KEYS.get(m["league"])
-        if not sport_key:
-            continue
-        by_sport.setdefault(sport_key, []).append(dict(m))
-
-    total_stored = 0
-    async with httpx.AsyncClient(timeout=20) as client:
-        for sport_key, sport_matches in by_sport.items():
-            try:
-                r = await client.get(
-                    f"{ODDS_BASE_URL}/sports/{sport_key}/odds",
-                    params={
-                        "apiKey": ODDS_API_KEY,
-                        "regions": "eu",
-                        "markets": "h2h,totals",
-                        "oddsFormat": "decimal",
-                        "dateFormat": "iso",
-                    }
-                )
-                if r.status_code != 200:
-                    print(f"Odds {sport_key}: HTTP {r.status_code}")
-                    continue
-                events = r.json()
-                total_stored += _store_odds_for_sport(events, sport_matches, sport_key)
-                await asyncio.sleep(0.3)
-            except Exception as e:
-                print(f"Exception odds {sport_key}: {e}")
-
-    print(f"Odds: {total_stored} cotes stockées")
-    return total_stored
-
-
-def _normalize_team_name(name: str) -> str:
-    """Normalise un nom d'équipe pour le matching."""
-    n = name.lower()
-    for prefix in ["fc ", "ac ", "as ", "sc ", "cf ", "rc ", "cd ", "ca ",
-                   "club ", "deportivo ", "real ", "sporting "]:
-        if n.startswith(prefix):
-            n = n[len(prefix):]
-    return n.replace(" ", "").replace("-", "").replace(".", "").strip()
-
-
-def _store_odds_for_sport(events: list, internal_matches: list, sport_key: str) -> int:
-    """Associe les events The Odds API aux matchs internes et stocke les cotes."""
-    stored = 0
-
-    # Index des matchs internes par équipes normalisées
-    internal_index = {}
-    for m in internal_matches:
-        key = (
-            _normalize_team_name(m["home"]),
-            _normalize_team_name(m["away"]),
-        )
-        internal_index[key] = m["id"]
-
-    conn = db(); c = conn.cursor()
-    try:
-        for event in events:
-            home_norm = _normalize_team_name(event.get("home_team", ""))
-            away_norm = _normalize_team_name(event.get("away_team", ""))
-            match_id = internal_index.get((home_norm, away_norm))
-            if not match_id:
-                # Tentative inverse (certaines API inversent home/away)
-                match_id = internal_index.get((away_norm, home_norm))
-            if not match_id:
-                continue
-
-            bookmakers = event.get("bookmakers") or []
-            for bk in bookmakers:
-                bk_name = bk.get("title") or bk.get("key") or "?"
-                for market_data in bk.get("markets") or []:
-                    market_key = market_data.get("key")  # 'h2h' ou 'totals'
-                    outcomes = market_data.get("outcomes") or []
-
-                    for out in outcomes:
-                        name = out.get("name", "")
-                        price = out.get("price")
-                        point = out.get("point")  # pour totals
-                        if price is None:
-                            continue
-
-                        # Mapping vers nos marchés internes
-                        internal_market = None
-                        if market_key == "h2h":
-                            if name == event.get("home_team"):
-                                internal_market = "1"
-                            elif name == event.get("away_team"):
-                                internal_market = "2"
-                            elif name.lower() == "draw":
-                                internal_market = "X"
-                        elif market_key == "totals" and point == 2.5:
-                            if name.lower() == "over":
-                                internal_market = "+2.5"
-                            elif name.lower() == "under":
-                                internal_market = "-2.5"
-
-                        if not internal_market:
-                            continue
-
-                        c.execute("""
-                            INSERT INTO match_odds (match_id, market, cote_bookmaker, bookmaker, updated_at)
-                            VALUES (%s, %s, %s, %s, NOW())
-                            ON CONFLICT (match_id, market, bookmaker) DO UPDATE SET
-                                cote_bookmaker = EXCLUDED.cote_bookmaker,
-                                updated_at = NOW()
-                        """, (match_id, internal_market, price, bk_name))
-                        stored += 1
-    finally:
-        conn.commit(); c.close(); conn.close()
-
-    return stored
 
 
 def _effective_proba(p):
@@ -2371,11 +2286,10 @@ def _build_safe_ticket(all_picks, min_cote=1.50, max_cote=1.60,
         min_proba_levels = [0.72, 0.68, 0.65, 0.62]
 
     def _eff(p):
-        proba = p.get("proba", 0)
+        proba = p.get("proba_tri", p.get("proba", 0))   # ✅
         if p.get("is_fallback", 0) == 1:
             proba *= 0.80
         return proba
-
     candidates = []
     for min_proba_safe in min_proba_levels:
         temp = [
@@ -2438,8 +2352,6 @@ def _build_safe_ticket(all_picks, min_cote=1.50, max_cote=1.60,
                 best_joint = joint
                 best_combo = list(combo)
 
-    if not best_combo and candidates:
-        return [candidates[0]]
     return best_combo or []
 
 
@@ -2465,103 +2377,32 @@ def _build_safe_ticket_cascade(all_picks):
             max_pick_cote=max_pick_cote,
             min_proba_levels=proba_levels,
         )
-        if picks and len(picks) >= 1:
+        if picks and len(picks) >= 2:
             print(f"Safe niveau {idx+1} : {len(picks)} picks, cote {_calc_total_cote(picks)}")
             return picks
     
     # Fallback ultime : 1 seul pick avec la meilleure proba
+        # Fallback ultime : 2 picks les plus probables (jamais 1 seul)
     if all_picks:
         safe_market_picks = [p for p in all_picks if p["market"] in _SAFE_MARKETS]
-        if not safe_market_picks:
-            safe_market_picks = all_picks
-        best = max(safe_market_picks, key=lambda p: _effective_proba(p))
-        if _effective_proba(best) >= 0.55:
-            print(f"Safe single : {best['market']} (cote {best['cote']})")
-            return [best]
-    
+        if len(safe_market_picks) < 2:
+            return []
+        sorted_picks = sorted(safe_market_picks, key=lambda p: -_effective_proba(p))
+        # 1 pick par match
+        selected = []
+        used = set()
+        for p in sorted_picks:
+            if p["match_id"] in used:
+                continue
+            selected.append(p)
+            used.add(p["match_id"])
+            if len(selected) >= 2:
+                break
+        if len(selected) >= 2:
+            print(f"Safe fallback : 2 picks, cote {_calc_total_cote(selected)}")
+            return selected
     return []
-
-def _build_value_safe_ticket(all_picks, min_value=1.03, min_n=2, max_n=4, max_cote=4.00):
-    """
-    Construit un safe basé UNIQUEMENT sur des value bets réels.
-    value = proba_modele * cote_bookmaker
-    Ne garde que les picks où value >= min_value.
-    """
-    if not all_picks:
-        return []
-
-    # Récupérer toutes les cotes bookmaker pour les matchs concernés
-    match_ids = list({p["match_id"] for p in all_picks})
-    if not match_ids:
-        return []
-
-    conn = db(); c = conn.cursor()
-    placeholders = ",".join(["%s"] * len(match_ids))
-    c.execute(f"""
-        SELECT match_id, market, cote_bookmaker, bookmaker
-        FROM match_odds
-        WHERE match_id IN ({placeholders})
-    """, match_ids)
-    odds_rows = c.fetchall()
-    c.close(); conn.close()
-
-    # Construire un index (match_id, market) -> meilleure cote bookmaker
-    odds_index = {}
-    for row in odds_rows:
-        key = (row["match_id"], row["market"])
-        existing = odds_index.get(key)
-        if not existing or row["cote_bookmaker"] > existing["cote_bookmaker"]:
-            odds_index[key] = {
-                "cote_bookmaker": row["cote_bookmaker"],
-                "bookmaker": row["bookmaker"],
-            }
-
-    # Enrichir les picks avec les cotes réelles et calculer la value
-    value_picks = []
-    for p in all_picks:
-        key = (p["match_id"], p["market"])
-        odd = odds_index.get(key)
-        if not odd:
-            continue
-
-        cote_bk = odd["cote_bookmaker"]
-        value = p["proba"] * cote_bk
-
-        if value < min_value:
-            continue
-
-        enriched = dict(p)
-        enriched["cote_bookmaker"] = round(cote_bk, 2)
-        enriched["bookmaker"] = odd["bookmaker"]
-        enriched["value"] = round(value, 3)
-        value_picks.append(enriched)
-
-    if len(value_picks) < min_n:
-        return []
-
-    # Trier par value décroissante
-    value_picks.sort(key=lambda p: -p["value"])
-
-    # Prendre les meilleurs, 1 par match, sans dépasser max_cote
-    selected = []
-    used_matches = set()
-    for p in value_picks:
-        if p["match_id"] in used_matches:
-            continue
-        # Vérifier que la cote totale reste raisonnable
-        test_cote = 1.0
-        for sp in selected:
-            test_cote *= sp["cote_bookmaker"]
-        test_cote *= p["cote_bookmaker"]
-        if test_cote > max_cote:
-            continue
-
-        selected.append(p)
-        used_matches.add(p["match_id"])
-        if len(selected) >= max_n:
-            break
-
-    return selected if len(selected) >= min_n else []
+    
 
 def _summarize_ticket(picks):
     if not picks:
@@ -2593,85 +2434,7 @@ def _summarize_ticket(picks):
         "picks": picks,
     }
     
-def _calc_risky_pick(m):
-    hw = m.get("home_win") or 0
-    d = m.get("draw") or 0
-    aw = m.get("away_win") or 0
-    over_25 = m.get("over_25") or 0
-    over_35 = m.get("over_35") or 0
-    under_25 = m.get("under_25") or 0
-    btts = m.get("btts_yes") or 0
-    fh_goal = m.get("first_half_goal") or 0
-    fh_over_15 = m.get("first_half_over_15") or 0
-    hcp2_home = m.get("handicap_home_minus2") or 0
-    hcp2_away = m.get("handicap_away_minus2") or 0
-    home_xg = m.get("home_xg") or 0
-    away_xg = m.get("away_xg") or 0
-    total_xg = m.get("total_xg") or 0
 
-    candidates = []
-    if hw >= 0.75:
-        candidates.append(("1", m["home"], hw, 1.0 / hw))
-    if aw >= 0.75:
-        candidates.append(("2", m["away"], aw, 1.0 / aw))
-    if home_xg < 1.3 and away_xg < 1.3 and hw < 0.40 and aw < 0.40 and d >= 0.28:
-        candidates.append(("X", "Match nul", d, 1.0 / d))
-    if hw > 0.70 and home_xg > 1.9 and away_xg < 1.0 and hcp2_home > 0.28:
-        candidates.append(("H-2 D", "Handicap -2 " + m["home"], hcp2_home, 1.0 / hcp2_home))
-    if aw > 0.70 and away_xg > 1.9 and home_xg < 1.0 and hcp2_away > 0.28:
-        candidates.append(("H-2 E", "Handicap -2 " + m["away"], hcp2_away, 1.0 / hcp2_away))
-    if 0.62 <= over_25 <= 0.72:
-        candidates.append(("+2.5", "+2.5 buts", over_25, 1.0 / over_25))
-    if 0.55 <= btts <= 0.77:
-        candidates.append(("BTTS", "Les 2 equipes marquent", btts, 1.0 / btts))
-    if total_xg > 3.8 and over_35 > 0.50:
-        candidates.append(("+3.5", "+3.5 buts", over_35, 1.0 / over_35))
-    if fh_goal >= 0.65:
-        candidates.append(("1MT", "But en 1ere MT", fh_goal, 1.0 / fh_goal))
-    if total_xg > 3.8 and fh_over_15 >= 0.45:
-        candidates.append(("+1.5 1MT", "+1.5 buts 1ere MT", fh_over_15, 1.0 / fh_over_15))
-    if total_xg < 2.3 and under_25 > 0.55:
-        candidates.append(("-2.5", "-2.5 buts", under_25, 1.0 / under_25))
-
-    if not candidates:
-        return None
-    best = min(candidates, key=lambda x: abs(x[3] - 2.0))
-    return {
-        "match_id": m["id"], "home": m["home"], "away": m["away"],
-        "league": m["league"], "kickoff": m["kickoff"],
-        "home_logo": m["home_logo"], "away_logo": m["away_logo"],
-        "market": best[0], "description": best[1],
-        "proba": round(best[2], 3), "cote": round(best[3], 2),
-    }
-
-def _pick_best_for_match(picks_for_match, min_cote=1.2, max_cote=1.6):
-    """
-    Choisit le meilleur pick d'un match dans la plage de cote cible (1.2-1.6).
-    - Priorité : picks dans la plage, triés par confiance décroissante
-    - Fallback : pick avec cote la plus proche de 1.4 si aucun dans la plage
-    """
-    if not picks_for_match:
-        return None
-
-    # 1. Candidates dans la plage cible
-    candidates = [
-        p for p in picks_for_match
-        if min_cote <= p["cote"] <= max_cote
-    ]
-
-    if candidates:
-        # Prendre le plus haute confiance, puis cote la plus proche de 1.4
-        candidates.sort(
-            key=lambda p: (-p.get("confidence", 0), abs(p["cote"] - 1.4))
-        )
-        return candidates[0]
-
-    # 2. Fallback : le pick le plus proche de 1.4
-    sorted_all = sorted(
-        picks_for_match,
-        key=lambda p: abs(p["cote"] - 1.4)
-    )
-    return sorted_all[0] if sorted_all else None
 
 def _build_weekly_ticket(all_picks):
     """
@@ -3059,6 +2822,7 @@ async def get_tickets(day: str):
         c = conn.cursor()
         c.execute(
             "SELECT * FROM matches WHERE SUBSTRING(kickoff, 1, 10) = %s "
+            "AND status NOT IN ('POSTPONED', 'CANCELLED', 'SUSPENDED', 'AWARDED') "
             "ORDER BY kickoff ASC",
             (day,),
         )
@@ -3098,7 +2862,7 @@ async def get_tickets(day: str):
             medium_short_pool,
             target_cote=2.75,
             min_n=2, max_n=4,
-            min_proba=0.55,
+            min_proba=0.65,
             max_per_market=2,
             max_per_group=2,
             max_per_league=2,
@@ -3116,7 +2880,7 @@ async def get_tickets(day: str):
             medium_long_pool,
             target_cote=4.25,
             min_n=3, max_n=5,
-            min_proba=0.50,
+            min_proba=0.60,
             max_per_market=2,
             max_per_group=3,
             max_per_league=3,
@@ -3139,7 +2903,7 @@ async def get_tickets(day: str):
                 risky_pool,
                 target_cote=8.0,
                 min_n=effective_min_n, max_n=6,
-                min_proba=0.45,
+                min_proba=0.55,
                 max_per_market=2,
                 max_per_group=3,
                 max_per_league=3,
