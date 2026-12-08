@@ -2128,6 +2128,24 @@ def _all_picks_for_match(m):
     HOME_LABELS = {"1", "DNB D", "WIN_MT_D", "Dom. marque", "H-1 D", "H+1 D"}
     AWAY_LABELS = {"2", "DNB E", "WIN_MT_E", "Ext. marque", "H-1 E", "H+1 E"}
 
+    # Profil du match : offensif ou défensif
+    total_xg_val = m.get("total_xg") or 0
+    home_scores_val = m.get("home_scores") or 0
+    away_scores_val = m.get("away_scores") or 0
+    btts_val = m.get("btts_yes") or 0
+    
+    # Offensif si les 2 attaques sont fortes ET le match a un gros total xG
+    is_offensive = (
+        total_xg_val >= 3.0 
+        or (home_scores_val >= 0.75 and away_scores_val >= 0.75 and btts_val >= 0.55)
+    )
+    # Défensif si peu de buts attendus ET les 2 équipes défensives
+    is_defensive = (
+        total_xg_val <= 2.3 
+        and home_scores_val <= 0.70 
+        and away_scores_val <= 0.70
+    )
+
     for label, prob, desc in markets:
         if prob is None:
             continue
@@ -2148,7 +2166,29 @@ def _all_picks_for_match(m):
         # 2. Calculer tous les bonus (ordre correct)
         form_bonus = _form_bonus(form_str, is_home, label)
         h2h_b = _h2h_bonus(h2h, is_home, label)
-
+        # --- Bonus/malus selon le profil du match ---
+        profile_bonus = 0
+        
+        if is_offensive:
+            # Favoriser les marchés offensifs
+            if label in ("BTTS", "BTTS+2.5"):
+                profile_bonus = +0.06
+            elif label in ("+2.5", "+3.5"):
+                profile_bonus = +0.04
+            # Pénaliser les "faux safes" Under
+            elif label in ("-2.5", "-3.5", "-4.5"):
+                profile_bonus = -0.10
+        
+        elif is_defensive:
+            if label == "-3.5":
+                profile_bonus = +0.02      # ← AJOUT
+            elif label == "-2.5":
+                profile_bonus = +0.04
+            elif label in ("+2.5", "+3.5"):
+                profile_bonus = -0.05
+            elif label in ("BTTS", "BTTS+2.5"):
+                profile_bonus = -0.04
+                
         btts_boost = 0
         if label == "BTTS":
             home_scores_val = m.get("home_scores") or 0
@@ -2157,7 +2197,7 @@ def _all_picks_for_match(m):
                 btts_boost = 0.05
 
         # 3. UNE SEULE assignation, avec tous les bonus
-        prob_for_tri = min(0.99, prob + form_bonus + h2h_b + btts_boost)
+        prob_for_tri = min(0.99, prob + form_bonus + h2h_b + btts_boost + profile_bonus)
 
         picks.append({
             "match_id": m["id"], "home": m["home"], "away": m["away"],
@@ -2252,19 +2292,17 @@ def _build_ticket_optimized(pool, target_cote, min_n, max_n,
 # ===== TICKET SAFE OPTIMISÉ (max joint prob) =====
 
 _SAFE_MARKETS = {
-    # Marchés des buts (over/under + BTTS)
-    "+1.5", "+2.5",
-    "-3.5", "-4.5",
-    "BTTS", "BTTS+2.5", "BTTS-3.5",
+    # Marchés des buts (over + BTTS)
+    "+1.5", "+2.5", "-3.5",
+    "BTTS", "BTTS+2.5",
     "Dom. marque", "Ext. marque",
     # But en 1ère mi-temps
     "1MT",
-    # Une équipe gagne au moins une MT (nouveau)
+    # Une équipe gagne au moins une MT
     "WIN_MT_D", "WIN_MT_E",
     # Doubles chances
     "1X", "12", "X2",
 }
-
 
 def _effective_proba(p):
     """Proba effective pour le tri. Pénalise les fallbacks de 20%."""
