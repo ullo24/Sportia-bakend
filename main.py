@@ -2216,11 +2216,18 @@ def _all_picks_for_match(m):
 def _build_ticket_optimized(pool, target_cote, min_n, max_n,
                              min_proba=0.50, max_per_market=2,
                              max_per_group=3, max_per_league=None,
-                             min_cote=None, max_cote=None):
+                             min_cote=None, max_cote=None,
+                             max_fallbacks=0):    
     if not pool:
         return []
 
-    filtered = [p for p in pool if p["proba"] >= min_proba or p.get("league") == "Champions League"]
+    #filtered = [p for p in pool if p["proba"] >= min_proba or p.get("league") == "Champions League"]
+    filtered = [p for p in pool if p["proba"] >= min_proba]
+    
+    # Si max_fallbacks = 0, on exclut tous les fallbacks
+    if max_fallbacks == 0:
+        filtered = [p for p in filtered if p.get("is_fallback", 0) == 0]
+    
     
     # Pas de fallback : si pas assez de picks de qualité, on retourne vide
     if len(filtered) < min_n:
@@ -2400,10 +2407,10 @@ def _build_safe_ticket_cascade(all_picks):
     """
     levels = [
         # (min_cote, max_cote, min_pick_cote, max_pick_cote, proba_levels)
-        (1.50, 1.60, 1.10, 1.80, [0.72, 0.68, 0.65, 0.62]),  # Niveau 1 : premium
-        (1.45, 1.65, 1.08, 1.85, [0.68, 0.64, 0.60, 0.56]),  # Niveau 2 : standard
-        (1.40, 1.70, 1.05, 1.90, [0.62, 0.58, 0.54, 0.50]),  # Niveau 3 : light
-        (1.35, 1.80, 1.03, 1.95, [0.58, 0.54, 0.50, 0.46]),  # Niveau 4 : minimal
+        (1.50, 1.60, 1.20, 1.80, [0.72, 0.68, 0.65, 0.62]),  # Niveau 1 : premium
+        (1.45, 1.65, 1.18, 1.85, [0.68, 0.64, 0.60, 0.56]),  # Niveau 2 : standard
+        (1.40, 1.70, 1.15, 1.90, [0.62, 0.58, 0.54, 0.50]),  # Niveau 3 : light
+        (1.35, 1.80, 1.12, 1.95, [0.58, 0.54, 0.50, 0.46]),  # Niveau 4 : minimal
     ]
     
     for idx, (min_cote, max_cote, min_pick_cote, max_pick_cote, proba_levels) in enumerate(levels):
@@ -2906,6 +2913,8 @@ async def get_tickets(day: str):
             max_per_league=2,
             min_cote=2.0,
             max_cote=3.5,
+            max_fallbacks=1,        # ← AJOUT
+
         ) or []
         medium_short_ids = {p["match_id"] for p in medium_short}
 # === MEDIUM LONG ===
@@ -2924,6 +2933,8 @@ async def get_tickets(day: str):
             max_per_league=3,
             min_cote=3.0,
             max_cote=5.5,
+            max_fallbacks=2,        # ← AJOUT
+
         ) or []
         medium_long_ids = {p["match_id"] for p in medium_long}
         # === RISKY ===
@@ -2947,6 +2958,8 @@ async def get_tickets(day: str):
                 max_per_league=3,
                 min_cote=6.0,
                 max_cote=10.0,
+                max_fallbacks=5,        # ← AJOUT
+
             ) or []
         else:
             risky = []        
