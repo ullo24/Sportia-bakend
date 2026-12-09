@@ -3643,7 +3643,7 @@ FC_LEAGUES_TO_IMPORT = {
     "SAU": {"key": "saudi1", "seasons": ["2026-2027", "2025-2026"]},
     
     # --- Amériques ---
-    "BRA": {"key": "brazil1", "seasons": ["2026", "2025"]},
+    #"BRA": {"key": "brazil1", "seasons": ["2026", "2025"]},
     "MLS": {"key": "usa1", "seasons": ["2026", "2025"]},
     # ... existant (JPN, KOR, CHN, SAU, BRA, MLS) ...
     # --- D2 tier 1 ---
@@ -3781,14 +3781,17 @@ async def run_fc_history_import():
                             match_id = 4_000_000_000 + numeric_hash
 
                             # Insertion dans PostgreSQL
-                            display_name = FC_LEAGUE_DISPLAY_NAMES.get(code, league_key)
+                            display_name = FC_LEAGUE_DISPLAY_NAMES.get(code)
+                            if not display_name:
+                                print(f"⚠️ Code {code} absent de FC_LEAGUE_DISPLAY_NAMES — SKIP")
+                                continue
                             c.execute("""
                                 INSERT INTO matches 
                                 (id, league, country, home, away, kickoff, status, home_goals, away_goals, updated_at)
                                 VALUES (%s, %s, %s, %s, %s, %s, 'FINISHED', %s, %s, NOW())
                                 ON CONFLICT (id) DO NOTHING
                             """, (
-                                match_id, league_key, "International", 
+                                match_id, display_name, "International", 
                                 home, away, kickoff, hg, ag
                             ))
                             total_inserted += 1
