@@ -2479,7 +2479,77 @@ def _summarize_ticket(picks):
         "picks": picks,
     }
     
+def _build_all_tickets(all_picks, all_picks_raw=None):
+    """
+    Construit les 4 tickets (Safe, MS, ML, Risky) selon la logique de PRODUCTION.
+    ⚠️  Source unique de vérité — utilisée par get_tickets ET les backtests.
+    
+    all_picks     : picks filtrés par priorité ligues (Safe, MS, ML)
+    all_picks_raw : picks NON filtrés (Risky — toutes ligues)
+                    Si None → utilise all_picks (compat)
+    """
+    if all_picks_raw is None:
+        print("⚠️ _build_all_tickets: all_picks_raw non fourni, Risky utilise le pool filtré")
+        all_picks_raw = list(all_picks)
+    # === SAFE (cascade 4 niveaux) ===
+    safe = _build_safe_ticket_cascade(all_picks)
+    safe_ids = {p["match_id"] for p in safe}
 
+    # === MEDIUM SHORT (0 fallback) ===
+    ms_pool = [p for p in all_picks if p["match_id"] not in safe_ids]
+    medium_short = _build_ticket_optimized(
+        ms_pool,
+        target_cote=2.75, min_n=2, max_n=4,
+        min_proba=0.65,
+        max_per_market=2, max_per_group=2, max_per_league=2,
+        min_cote=2.0, max_cote=3.5,
+        max_fallbacks=0,
+    ) or []
+    ms_ids = {p["match_id"] for p in medium_short}
+
+    # === MEDIUM LONG (1 fallback max) ===
+    ml_pool = [
+        p for p in all_picks
+        if p["match_id"] not in safe_ids and p["match_id"] not in ms_ids
+    ]
+    medium_long = _build_ticket_optimized(
+        ml_pool,
+        target_cote=4.25, min_n=3, max_n=5,
+        min_proba=0.60,
+        max_per_market=2, max_per_group=3, max_per_league=3,
+        min_cote=3.0, max_cote=5.5,
+        max_fallbacks=1,
+    ) or []
+    ml_ids = {p["match_id"] for p in medium_long}
+
+    # === RISKY (pool = all_picks_raw, toutes ligues, 2 fallbacks max) ===
+    risky_pool = [
+        p for p in all_picks_raw
+        if p["match_id"] not in safe_ids
+        and p["match_id"] not in ms_ids
+        and p["match_id"] not in ml_ids
+    ]
+    risky_distinct = len(set(p["match_id"] for p in risky_pool))
+    if risky_distinct >= 3:
+        effective_min_n = min(3, risky_distinct)
+        risky = _build_ticket_optimized(
+            risky_pool,
+            target_cote=8.0,
+            min_n=effective_min_n, max_n=6,
+            min_proba=0.50,
+            max_per_market=2, max_per_group=3, max_per_league=3,
+            min_cote=4.0, max_cote=10.0,
+            max_fallbacks=2,
+        ) or []
+    else:
+        risky = []
+
+    return {
+        "safe": safe,
+        "medium_short": medium_short,
+        "medium_long": medium_long,
+        "risky": risky,
+    }
 
 def _build_weekly_ticket(all_picks):
     """
@@ -2892,82 +2962,25 @@ async def get_tickets(day: str):
         # ✅ FIX RISKY : snapshot AVANT priorité (toutes ligues pour le Risky)
         all_picks_raw = list(all_picks)
 
-        # === Priorité ligues ===
-        all_picks = _split_picks_by_priority(all_picks)
-        
+               
         if not all_picks:
             return {"error": "Aucun pick disponible", "date": day}
-        
-                # 👈 Petite fonction utilitaire pour identifier la CL
-        def is_cl(p):
-            return p.get("league") == "Champions League"
-# === SAFE (cascade) ===
-        safe = _build_safe_ticket_cascade(all_picks)
-        safe_ids = {p["match_id"] for p in safe}
-# === MEDIUM SHORT (uniquement non-fallback) ===
-        medium_short_pool = [p for p in all_picks if p["match_id"] not in safe_ids]
-        medium_short = _build_ticket_optimized(
-            medium_short_pool,
-            target_cote=2.75,
-            min_n=2, max_n=4,
-            min_proba=0.65,
-            max_per_market=2,
-            max_per_group=2,
-            max_per_league=2,
-            min_cote=2.0,
-            max_cote=3.5,
-            max_fallbacks=0,        # ← AJOUT
 
-        ) or []
-        medium_short_ids = {p["match_id"] for p in medium_short}
-# === MEDIUM LONG ===
-        medium_long_pool = [
-            p for p in all_picks
-            if p["match_id"] not in safe_ids
-            and p["match_id"] not in medium_short_ids
-        ]
-        medium_long = _build_ticket_optimized(
-            medium_long_pool,
-            target_cote=4.25,
-            min_n=3, max_n=5,
-            min_proba=0.60,
-            max_per_market=2,
-            max_per_group=3,
-            max_per_league=3,
-            min_cote=3.0,
-            max_cote=5.5,
-            max_fallbacks=1,        # ← AJOUT
+        # ✅ Snapshot AVANT priorité (Risky = toutes ligues)
+        all_picks_raw = list(all_picks)
+        all_picks = _split_picks_by_priority(all_picks)
 
-        ) or []
-        medium_long_ids = {p["match_id"] for p in medium_long}
-     # === RISKY ===
-        # ✅ FIX : pool = all_picks_raw (toutes ligues, y compris secondaires)
-        risky_pool = [
-            p for p in all_picks_raw
-            if p["match_id"] not in safe_ids
-            and p["match_id"] not in medium_short_ids
-            and p["match_id"] not in medium_long_ids
-        ]
+        if not all_picks:
+            return {"error": "Aucun pick disponible", "date": day}
 
-        risky_distinct = len(set(p["match_id"] for p in risky_pool))
-        if risky_distinct >= 3:                        # ✅ seuil abaissé à 3
-            effective_min_n = min(3, risky_distinct)   # ✅ min_n = 3
-            risky = _build_ticket_optimized(
-                risky_pool,
-                target_cote=8.0,
-                min_n=effective_min_n, max_n=6,
-                min_proba=0.50,                        # ✅ 0.55 → 0.50
-                max_per_market=2,
-                max_per_group=3,
-                max_per_league=3,
-                min_cote=4.0,                          # ✅ 6.0 → 4.0
-                max_cote=10.0,
-                max_fallbacks=2,                       # ✅ 5 → 2
-            ) or []
-        else:
-            risky = []        
+        # ✅ Construction des 4 tickets (source unique de vérité)
+        tickets = _build_all_tickets(all_picks, all_picks_raw)
+        safe = tickets["safe"]
+        medium_short = tickets["medium_short"]
+        medium_long = tickets["medium_long"]
+        risky = tickets["risky"]
+
         match_map = {dict(r)["id"]: dict(r) for r in rows}
-
         def enrich(picks):
             for p in picks:
                 match = match_map.get(p["match_id"])
@@ -3867,11 +3880,12 @@ def clear_cache(prefix: str = ""):
     return {"status": "success", "deleted": deleted, "prefix": prefix or "(all)"}
 
 @app.get("/admin/safe-backtest")
-def safe_backtest(days: int = 14, min_cote: float = 2.00, max_cote: float = 2.50):
+@app.get("/admin/safe-backtest")
+def safe_backtest(days: int = 14):
     """
-    Backteste le ticket safe sur les N derniers jours.
-    Ignore les jours avec matchs sans score ou safes hors bornes.
-    Exclut les fallbacks (is_fallback = 0).
+    Backteste UNIQUEMENT le ticket Safe sur N jours.
+    Utilise la MÊME cascade que la production.
+    Filtre : matchs FINISHED avec score, non-fallback.
     """
     today = date.today()
     total_days = 0
@@ -3880,6 +3894,7 @@ def safe_backtest(days: int = 14, min_cote: float = 2.00, max_cote: float = 2.50
     safes_won = 0
     safes_lost = 0
     joint_probs = []
+    cotes = []
     details = []
 
     for i in range(1, days + 1):
@@ -3917,7 +3932,10 @@ def safe_backtest(days: int = 14, min_cote: float = 2.00, max_cote: float = 2.50
             details.append({"date": day_str, "status": "no_picks"})
             continue
 
-        safe = _build_safe_ticket(all_picks, min_cote=min_cote, max_cote=max_cote)
+        all_picks = _split_picks_by_priority(all_picks)
+
+        # ✅ Cascade (identique à la prod)
+        safe = _build_safe_ticket_cascade(all_picks)
 
         if not safe:
             details.append({"date": day_str, "status": "no_safe"})
@@ -3928,6 +3946,7 @@ def safe_backtest(days: int = 14, min_cote: float = 2.00, max_cote: float = 2.50
         for p in safe:
             joint *= p["proba"]
         joint_probs.append(joint)
+        cotes.append(safe_cote)
 
         match_map = {dict(r)["id"]: dict(r) for r in rows}
         pick_results = []
@@ -3940,53 +3959,31 @@ def safe_backtest(days: int = 14, min_cote: float = 2.00, max_cote: float = 2.50
                 has_unknown = True
                 pick_results.append({
                     "match": f"{p['home']} vs {p['away']}",
-                    "market": p["market"],
-                    "result": "unknown",
+                    "market": p["market"], "result": "unknown",
                     "reason": "Match introuvable",
                 })
                 continue
-
             ev = _evaluate_pick(p, match)
-
             if ev["result"] == "pending":
                 has_unknown = True
                 pick_results.append({
                     "match": f"{p['home']} vs {p['away']}",
-                    "market": p["market"],
-                    "result": "unknown",
+                    "market": p["market"], "result": "unknown",
                     "reason": ev["reason"],
                 })
                 continue
-
             if ev["result"] != "won":
                 all_won = False
-
             pick_results.append({
                 "match": f"{p['home']} vs {p['away']}",
-                "market": p["market"],
-                "proba": p["proba"],
-                "cote": p["cote"],
-                "result": ev["result"],
-                "score": ev["current_score"],
+                "market": p["market"], "proba": p["proba"], "cote": p["cote"],
+                "result": ev["result"], "score": ev["current_score"],
             })
 
         if has_unknown:
             details.append({
-                "date": day_str,
-                "status": "unknown",
-                "safe_cote": safe_cote,
-                "joint_prob": round(joint, 4),
-                "picks": pick_results,
-            })
-            continue
-
-        if not (min_cote <= safe_cote <= max_cote):
-            details.append({
-                "date": day_str,
-                "status": "hors_bornes",
-                "safe_cote": safe_cote,
-                "joint_prob": round(joint, 4),
-                "hors_bornes": True,
+                "date": day_str, "status": "unknown",
+                "safe_cote": safe_cote, "joint_prob": round(joint, 4),
                 "picks": pick_results,
             })
             continue
@@ -4002,12 +3999,12 @@ def safe_backtest(days: int = 14, min_cote: float = 2.00, max_cote: float = 2.50
             "status": "won" if all_won else "lost",
             "safe_cote": safe_cote,
             "joint_prob": round(joint, 4),
-            "hors_bornes": False,
             "picks": pick_results,
         })
 
     taux_reel = (safes_won / days_with_safe) if days_with_safe > 0 else 0
     joint_moy = (sum(joint_probs) / len(joint_probs)) if joint_probs else 0
+    cote_moy = (sum(cotes) / len(cotes)) if cotes else 0
     ecart = (taux_reel - joint_moy) * 100
 
     if abs(ecart) < 10:
@@ -4026,27 +4023,25 @@ def safe_backtest(days: int = 14, min_cote: float = 2.00, max_cote: float = 2.50
         "safes_lost": safes_lost,
         "taux_reel_pct": round(taux_reel * 100, 2),
         "joint_prob_moy_pct": round(joint_moy * 100, 2),
+        "cote_moy": round(cote_moy, 2),
         "ecart_pct": round(ecart, 2),
         "calibration": calibration,
-        "min_cote": min_cote,
-        "max_cote": max_cote,
+        "logic": "production-aligned (cascade 4 niveaux)",
         "details": details,
     }
-
+    
 @app.get("/admin/tickets-backtest")
 def tickets_backtest(days: int = 30):
     """
-    Backteste les 4 tickets (safe, medium_short, medium_long, risky)
-    sur les N derniers jours. Compare taux réel vs joint_prob annoncée.
+    Backteste les 4 tickets sur N jours avec la MÊME logique qu'en production.
+    ⚠️  Utilise _build_all_tickets → aligné sur get_tickets.
     """
-    from itertools import combinations
-
     today = date.today()
     results = {
-        "safe":         {"wins": 0, "losses": 0, "unknown": 0, "joints": []},
-        "medium_short": {"wins": 0, "losses": 0, "unknown": 0, "joints": []},
-        "medium_long":  {"wins": 0, "losses": 0, "unknown": 0, "joints": []},
-        "risky":        {"wins": 0, "losses": 0, "unknown": 0, "joints": []},
+        "safe":         {"wins": 0, "losses": 0, "unknown": 0, "joints": [], "cotes": []},
+        "medium_short": {"wins": 0, "losses": 0, "unknown": 0, "joints": [], "cotes": []},
+        "medium_long":  {"wins": 0, "losses": 0, "unknown": 0, "joints": [], "cotes": []},
+        "risky":        {"wins": 0, "losses": 0, "unknown": 0, "joints": [], "cotes": []},
     }
     days_with_data = 0
     day_details = []
@@ -4082,45 +4077,19 @@ def tickets_backtest(days: int = 30):
         if len(all_picks) < 2:
             continue
 
-        # Construire les 4 tickets du jour
-        safe = _build_safe_ticket(all_picks, min_cote=2.00, max_cote=2.50)
-        safe_ids = {p["match_id"] for p in safe}
+        # ✅ Snapshot AVANT priorité (comme en prod)
+        all_picks_raw = list(all_picks)
+        all_picks_priority = _split_picks_by_priority(all_picks)
 
-        ms_pool = [p for p in all_picks if p["match_id"] not in safe_ids]
-        medium_short = _build_ticket_optimized(
-            ms_pool, target_cote=10.0, min_n=3, max_n=5,
-            min_proba=0.58, max_per_market=1, max_per_group=2,
-            max_per_league=2, min_cote=7.0, max_cote=12.0,
-        )
-        ms_ids = {p["match_id"] for p in medium_short}
+        if not all_picks_priority:
+            continue
 
-        ml_pool = [
-            p for p in all_picks
-            if p["match_id"] not in safe_ids and p["match_id"] not in ms_ids
-        ]
-        medium_long = _build_ticket_optimized(
-            ml_pool, target_cote=20.0, min_n=4, max_n=7,
-            min_proba=0.52, max_per_market=2, max_per_group=3,
-            max_per_league=3, min_cote=15.0, max_cote=30.0,
-        )
-        ml_ids = {p["match_id"] for p in medium_long}
-
-        rk_pool = [
-            p for p in all_picks
-            if p["match_id"] not in safe_ids
-            and p["match_id"] not in ms_ids
-            and p["match_id"] not in ml_ids
-        ]
-        rk_distinct = len(set(p["match_id"] for p in rk_pool))
-        if rk_distinct >= 5:
-            risky = _build_ticket_optimized(
-                rk_pool, target_cote=100.0,
-                min_n=min(7, rk_distinct), max_n=9,
-                min_proba=0.45, max_per_market=3, max_per_group=4,
-                max_per_league=4, min_cote=50.0, max_cote=150.0,
-            )
-        else:
-            risky = []
+        # ✅ MÊME fonction que la prod
+        tickets = _build_all_tickets(all_picks_priority, all_picks_raw)
+        safe = tickets["safe"]
+        medium_short = tickets["medium_short"]
+        medium_long = tickets["medium_long"]
+        risky = tickets["risky"]
 
         match_map = {dict(r)["id"]: dict(r) for r in rows}
 
@@ -4131,6 +4100,7 @@ def tickets_backtest(days: int = 30):
             for p in picks:
                 joint *= p["proba"]
             results[ticket_name]["joints"].append(joint)
+            results[ticket_name]["cotes"].append(_calc_total_cote(picks))
 
             all_won = True
             has_unknown = False
@@ -4161,17 +4131,21 @@ def tickets_backtest(days: int = 30):
         day_details.append({
             "date": day_str,
             "safe_count": len(safe),
+            "safe_cote": _calc_total_cote(safe) if safe else 0,
             "ms_count": len(medium_short),
+            "ms_cote": _calc_total_cote(medium_short) if medium_short else 0,
             "ml_count": len(medium_long),
+            "ml_cote": _calc_total_cote(medium_long) if medium_long else 0,
             "risky_count": len(risky),
+            "risky_cote": _calc_total_cote(risky) if risky else 0,
         })
 
-    # Calculer les stats par ticket
     output = {}
     for name, r in results.items():
         total = r["wins"] + r["losses"]
         taux_reel = (r["wins"] / total) if total > 0 else 0
         joint_moy = (sum(r["joints"]) / len(r["joints"])) if r["joints"] else 0
+        cote_moy = (sum(r["cotes"]) / len(r["cotes"])) if r["cotes"] else 0
         ecart = (taux_reel - joint_moy) * 100
 
         if abs(ecart) < 10:
@@ -4188,6 +4162,7 @@ def tickets_backtest(days: int = 30):
             "total_evaluable": total,
             "taux_reel_pct": round(taux_reel * 100, 2),
             "joint_prob_moy_pct": round(joint_moy * 100, 2),
+            "cote_moy": round(cote_moy, 2),
             "ecart_pct": round(ecart, 2),
             "calibration": cal,
         }
@@ -4195,9 +4170,11 @@ def tickets_backtest(days: int = 30):
     return {
         "period_days": days,
         "days_with_data": days_with_data,
+        "logic": "production-aligned (_build_all_tickets)",
         "tickets": output,
         "daily_breakdown": day_details,
     }
+    
 # ===== RE-PRÉDICTION HISTORIQUE (AS-OF) =====
 # ===== STATUT IMPORT XG BZZOIRO (niveau module, obligatoire) =====
 _BZZOIRO_STATUS = {
