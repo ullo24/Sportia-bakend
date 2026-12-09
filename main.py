@@ -2217,28 +2217,25 @@ def _build_ticket_optimized(pool, target_cote, min_n, max_n,
                              min_proba=0.50, max_per_market=2,
                              max_per_group=3, max_per_league=None,
                              min_cote=None, max_cote=None,
-                             max_fallbacks=0):    
+                             max_fallbacks=0):
     if not pool:
         return []
 
-    #filtered = [p for p in pool if p["proba"] >= min_proba or p.get("league") == "Champions League"]
     filtered = [p for p in pool if p["proba"] >= min_proba]
-    
-    # Si max_fallbacks = 0, on exclut tous les fallbacks
+
+    # Si max_fallbacks == 0 → exclusion stricte (comportement actuel conservé)
     if max_fallbacks == 0:
         filtered = [p for p in filtered if p.get("is_fallback", 0) == 0]
-    
-    
-    # Pas de fallback : si pas assez de picks de qualité, on retourne vide
+
     if len(filtered) < min_n:
         return []
-        
+
     best_combo = None
     best_diff = float('inf')
 
     for n in range(min_n, min(max_n, len(filtered)) + 1):
         ideal_per_pick = target_cote ** (1.0 / n)
-        
+
         candidates = sorted(
             filtered,
             key=lambda p: (
@@ -2248,44 +2245,46 @@ def _build_ticket_optimized(pool, target_cote, min_n, max_n,
                 -p.get("proba_tri", p.get("proba", 0)),
             )
         )
-        
+
         combo = []
         used_matches = set()
         market_count = {}
         group_count = {}
-        league_count = {}           # ← doit être ICI, avant le for
+        league_count = {}
         for p in candidates:
             if len(combo) >= n:
                 break
             if p["match_id"] in used_matches:
                 continue
-            
             mk = p["market"]
             if market_count.get(mk, 0) >= max_per_market:
                 continue
-            
             gr = p.get("group", "other")
             if group_count.get(gr, 0) >= max_per_group:
                 continue
-            
             lg = p.get("league", "?")
             if max_per_league and league_count.get(lg, 0) >= max_per_league:
                 continue
-            
             combo.append(p)
             used_matches.add(p["match_id"])
             market_count[mk] = market_count.get(mk, 0) + 1
             group_count[gr] = group_count.get(gr, 0) + 1
             league_count[lg] = league_count.get(lg, 0) + 1
-            
+
         if len(combo) < min_n:
             continue
+
+        # ✅ FIX : rejeter le combo s'il contient trop de fallbacks
+        n_fb = sum(1 for p in combo if p.get("is_fallback", 0) == 1)
+        if n_fb > max_fallbacks:
+            continue
+
         cote = _calc_total_cote(combo)
         if max_cote is not None and cote > max_cote:
             continue
         if min_cote is not None and cote < min_cote:
             continue
-        diff = abs(cote - target_cote)    
+        diff = abs(cote - target_cote)
         joint = 1.0
         for p in combo:
             joint *= p["proba"]
@@ -2296,6 +2295,7 @@ def _build_ticket_optimized(pool, target_cote, min_n, max_n,
             best_diff = score
             best_combo = combo
     return best_combo or []
+                                 
 # ===== TICKET SAFE OPTIMISÉ (max joint prob) =====
 
 _SAFE_MARKETS = {
@@ -2889,9 +2889,12 @@ async def get_tickets(day: str):
         if not all_picks:
             return {"error": "Aucun pick disponible", "date": day}
 
-                # === Priorité ligues ===
-        all_picks = _split_picks_by_priority(all_picks)
+        # ✅ FIX RISKY : snapshot AVANT priorité (toutes ligues pour le Risky)
+        all_picks_raw = list(all_picks)
 
+        # === Priorité ligues ===
+        all_picks = _split_picks_by_priority(all_picks)
+        
         if not all_picks:
             return {"error": "Aucun pick disponible", "date": day}
         
@@ -2913,7 +2916,7 @@ async def get_tickets(day: str):
             max_per_league=2,
             min_cote=2.0,
             max_cote=3.5,
-            max_fallbacks=1,        # ← AJOUT
+            max_fallbacks=0,        # ← AJOUT
 
         ) or []
         medium_short_ids = {p["match_id"] for p in medium_short}
@@ -2933,33 +2936,33 @@ async def get_tickets(day: str):
             max_per_league=3,
             min_cote=3.0,
             max_cote=5.5,
-            max_fallbacks=2,        # ← AJOUT
+            max_fallbacks=1,        # ← AJOUT
 
         ) or []
         medium_long_ids = {p["match_id"] for p in medium_long}
-        # === RISKY ===
+     # === RISKY ===
+        # ✅ FIX : pool = all_picks_raw (toutes ligues, y compris secondaires)
         risky_pool = [
-            p for p in all_picks
+            p for p in all_picks_raw
             if p["match_id"] not in safe_ids
             and p["match_id"] not in medium_short_ids
             and p["match_id"] not in medium_long_ids
         ]
 
         risky_distinct = len(set(p["match_id"] for p in risky_pool))
-        if risky_distinct >= 4:
-            effective_min_n = min(4, risky_distinct)
+        if risky_distinct >= 3:                        # ✅ seuil abaissé à 3
+            effective_min_n = min(3, risky_distinct)   # ✅ min_n = 3
             risky = _build_ticket_optimized(
                 risky_pool,
                 target_cote=8.0,
                 min_n=effective_min_n, max_n=6,
-                min_proba=0.55,
+                min_proba=0.50,                        # ✅ 0.55 → 0.50
                 max_per_market=2,
                 max_per_group=3,
                 max_per_league=3,
-                min_cote=6.0,
+                min_cote=4.0,                          # ✅ 6.0 → 4.0
                 max_cote=10.0,
-                max_fallbacks=5,        # ← AJOUT
-
+                max_fallbacks=2,                       # ✅ 5 → 2
             ) or []
         else:
             risky = []        
