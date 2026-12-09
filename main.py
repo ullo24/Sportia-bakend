@@ -3880,7 +3880,6 @@ def clear_cache(prefix: str = ""):
     return {"status": "success", "deleted": deleted, "prefix": prefix or "(all)"}
 
 @app.get("/admin/safe-backtest")
-@app.get("/admin/safe-backtest")
 def safe_backtest(days: int = 14):
     """
     Backteste UNIQUEMENT le ticket Safe sur N jours.
@@ -4194,107 +4193,7 @@ async def repredict_history(background_tasks: BackgroundTasks, limit: int = 0):
     background_tasks.add_task(run_repredict_history, limit)
     return {"status": "started", "message": "Vérifie les logs Render et GET /admin/repredict-status"}
 
-@app.post("/admin/import-bzzoiro-xg")
-async def import_bzzoiro_xg(background_tasks: BackgroundTasks, limit: int = 200):
-    """Importe les xG réels pour les matchs FINISHED qui n'en ont pas encore."""
-    background_tasks.add_task(run_import_bzzoiro_xg, limit)
-    return {"status": "started", "message": f"Import xG Bzzoiro pour {limit} matchs en arrière-plan"}
 
-
-async def run_import_bzzoiro_xg(limit: int = 200):
-    global _BZZOIRO_STATUS
-    _BZZOIRO_STATUS = {"running": True, "done": 0, "total": 0, "updated": 0, "not_found": 0, "errors": 0}
-
-    try:
-        # 1. Récupère les matchs sans xG
-        conn = db(); c = conn.cursor()
-        c.execute("""
-            SELECT id, home, away, kickoff, league,
-                   SUBSTRING(kickoff, 1, 10) as match_date
-            FROM matches
-            WHERE status = 'FINISHED'
-              AND home_goals IS NOT NULL
-              AND xg_home_real IS NULL
-            ORDER BY kickoff DESC
-            LIMIT %s
-        """, (limit,))
-        rows = c.fetchall()
-        c.close(); conn.close()
-
-        _BZZOIRO_STATUS["total"] = len(rows)
-        print(f"=== Import xG Bzzoiro pour {len(rows)} matchs ===")
-
-        if not rows:
-            return
-
-        # 2. Groupe par date
-        from collections import defaultdict
-        by_date = defaultdict(list)
-        for r in rows:
-            by_date[r["match_date"]].append(r)
-
-        print(f"   {len(by_date)} dates distinctes à traiter")
-
-        headers = {"Authorization": f"Token {BZZOIRO_API_KEY}"}
-
-        # 3. Pour chaque date : 1 seule requête Bzzoiro
-        async with httpx.AsyncClient(timeout=20) as client:
-            for date_str, date_rows in sorted(by_date.items(), reverse=True):
-                try:
-                    r = await client.get(
-                        f"{BZZOIRO_BASE_URL}/events/",
-                        headers=headers,
-                        params={"date_from": date_str, "date_to": date_str, "limit": 200}
-                    )
-                    if r.status_code != 200:
-                        print(f"   {date_str}: HTTP {r.status_code}")
-                        _BZZOIRO_STATUS["done"] += len(date_rows)
-                        continue
-
-                    events = r.json().get("results", [])
-                    print(f"   {date_str}: {len(events)} events Bzzoiro, {len(date_rows)} matchs à matcher")
-
-                    # 4. Fuzzy match pour chaque match de cette date
-                    for row in date_rows:
-                        event_id = _best_match(row["home"], row["away"], events, threshold=0.75)
-                        if not event_id:
-                            _BZZOIRO_STATUS["not_found"] += 1
-                            _BZZOIRO_STATUS["done"] += 1
-                            continue
-
-                        home_xg, away_xg = await fetch_bzzoiro_xg(event_id)
-                        if home_xg is None or away_xg is None:
-                            _BZZOIRO_STATUS["not_found"] += 1
-                            _BZZOIRO_STATUS["done"] += 1
-                            continue
-
-                        conn = db(); c = conn.cursor()
-                        c.execute(
-                            "UPDATE matches SET xg_home_real = %s, xg_away_real = %s, source_primary = 'bzzoiro' WHERE id = %s",
-                            (round(float(home_xg), 3), round(float(away_xg), 3), row["id"])
-                        )
-                        conn.commit(); c.close(); conn.close()
-
-                        _BZZOIRO_STATUS["updated"] += 1
-                        _BZZOIRO_STATUS["done"] += 1
-                        await asyncio.sleep(0.1)
-
-                    print(f"   {date_str}: OK={_BZZOIRO_STATUS['updated']} not_found={_BZZOIRO_STATUS['not_found']}")
-                    await asyncio.sleep(0.3)
-
-                except Exception as e:
-                    print(f"   Erreur date {date_str}: {e}")
-                    _BZZOIRO_STATUS["errors"] += 1
-
-        print(f"=== Import terminé: OK={_BZZOIRO_STATUS['updated']} not_found={_BZZOIRO_STATUS['not_found']} errors={_BZZOIRO_STATUS['errors']} ===")
-
-    except Exception as e:
-        print(f"=== CRASH import Bzzoiro: {e} ===")
-        import traceback
-        traceback.print_exc()
-    finally:
-        _BZZOIRO_STATUS["running"] = False
-        
 @app.post("/admin/fetch-odds")
 async def admin_fetch_odds(day: str = None):
     target = day or date.today().isoformat()
