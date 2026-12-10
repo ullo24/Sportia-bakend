@@ -4389,10 +4389,10 @@ async def run_import_bzzoiro_xg(limit: int = 200):
         print(f"=== Import xG Bzzoiro pour {len(rows)} matchs ===")
 
         if not rows:
-            print("=== Aucun match à enrichir ===")
             return
 
         from collections import defaultdict
+        from datetime import datetime, timedelta
         by_date = defaultdict(list)
         for r in rows:
             by_date[r["match_date"]].append(r)
@@ -4401,13 +4401,19 @@ async def run_import_bzzoiro_xg(limit: int = 200):
 
         headers = {"Authorization": f"Token {BZZOIRO_API_KEY}"}
 
+        # ✅ FIX : fetch J-1, J, J+1 pour couvrir le décalage UTC
         async with httpx.AsyncClient(timeout=20) as client:
             for date_str, date_rows in sorted(by_date.items(), reverse=True):
                 try:
+                    # Calcul des 3 dates autour
+                    d = datetime.strptime(date_str, "%Y-%m-%d").date()
+                    d_minus = (d - timedelta(days=1)).isoformat()
+                    d_plus  = (d + timedelta(days=1)).isoformat()
+
                     r = await client.get(
                         f"{BZZOIRO_BASE_URL}/events/",
                         headers=headers,
-                        params={"date_from": date_str, "date_to": date_str, "limit": 200}
+                        params={"date_from": d_minus, "date_to": d_plus, "limit": 500}
                     )
                     if r.status_code != 200:
                         print(f"   {date_str}: HTTP {r.status_code}")
@@ -4415,10 +4421,11 @@ async def run_import_bzzoiro_xg(limit: int = 200):
                         continue
 
                     events = r.json().get("results", [])
-                    print(f"   {date_str}: {len(events)} events Bzzoiro, {len(date_rows)} matchs à matcher")
+                    print(f"   {date_str}: {len(events)} events Bzzoiro (±1j), {len(date_rows)} matchs à matcher")
 
                     for row in date_rows:
-                        event_id = _best_match(row["home"], row["away"], events, threshold=0.75)
+                        # ✅ threshold 0.75 → 0.70 (plus permissif)
+                        event_id = _best_match(row["home"], row["away"], events, threshold=0.70)
                         if not event_id:
                             _BZZOIRO_STATUS["not_found"] += 1
                             _BZZOIRO_STATUS["done"] += 1
@@ -4456,7 +4463,7 @@ async def run_import_bzzoiro_xg(limit: int = 200):
         traceback.print_exc()
     finally:
         _BZZOIRO_STATUS["running"] = False
-        
+
 @app.get("/debug/fc-leagues")
 async def debug_fc_leagues():
     headers = {"Authorization": f"Bearer {FC_API_KEY}"}
