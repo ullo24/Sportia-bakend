@@ -73,6 +73,7 @@ if not DATABASE_URL:
 # Plus besoin de DB_PATH = "/tmp/sportia.db"
 
 #DB_PATH = "/tmp/sportia.db"
+_HT_SYNC_STATUS = {"running": False, "done": 0, "total": 0, "updated": 0, "not_found": 0, "errors": 0}
 _PIPELINE_RUNNING = False
 
 # Cache pour les ETags Zafronix (URL -> ETag)
@@ -1386,8 +1387,8 @@ async def fetch_bzzoiro_xg(event_id: int):
 async def daily_pipeline():
     _H2H_CACHE.clear()
     global _PIPELINE_RUNNING
-    if _PIPELINE_RUNNING:
-        print("=== Pipeline deja en cours, SKIP ===")
+    if _PIPELINE_RUNNING or _HT_SYNC_STATUS.get("running"):
+        print("=== Pipeline SKIP : sync en cours ou pipeline déjà lancé ===")
         return
     _PIPELINE_RUNNING = True
     try:
@@ -2678,10 +2679,9 @@ def root():
     return {"status": "ok", "app": "SportIA Predict", "version": "3.0"}
 
 
-@app.api_route("/health", methods=["GET", "HEAD"])
+@app.api_route("/health", methods=["GET", "HEAD"], name="health")
 def health_check():
     return {"status": "ok"}
-
 
 @app.get("/quota")
 def quota():
@@ -4492,6 +4492,11 @@ def sync_ht_status():
 
 async def run_sync_ht_goals(days: int = 60):
     global _HT_SYNC_STATUS
+    # ✅ Guard : empêche le sync si le pipeline tourne
+    if _PIPELINE_RUNNING:
+        print("=== Sync ht_goals SKIP : pipeline en cours ===")
+        _HT_SYNC_STATUS = {"running": False, "error": "pipeline_running"}
+        return
     _HT_SYNC_STATUS = {"running": True, "done": 0, "total": 0, "updated": 0, "not_found": 0, "errors": 0}
 
     try:
