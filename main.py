@@ -1622,6 +1622,8 @@ async def daily_pipeline():
                         home_logo = EXCLUDED.home_logo, away_logo = EXCLUDED.away_logo,
                         kickoff = EXCLUDED.kickoff, status = EXCLUDED.status,
                         home_goals = EXCLUDED.home_goals, away_goals = EXCLUDED.away_goals,
+                        ht_home_goals = COALESCE(EXCLUDED.ht_home_goals, matches.ht_home_goals),
+                        ht_away_goals = COALESCE(EXCLUDED.ht_away_goals, matches.ht_away_goals),
                         home_win = EXCLUDED.home_win, draw = EXCLUDED.draw, away_win = EXCLUDED.away_win,
                         confidence = EXCLUDED.confidence, updated_at = EXCLUDED.updated_at
                     """,
@@ -3480,14 +3482,21 @@ async def run_history_import():
                                 continue
 
                             # On insère avec le statut FINISHED
+                            ht_h = m.get("score", {}).get("halfTime", {}).get("home")
+                            ht_a = m.get("score", {}).get("halfTime", {}).get("away")
                             c.execute("""
                                 INSERT INTO matches 
-                                (id, league, country, home, away, kickoff, status, home_goals, away_goals, updated_at)
-                                VALUES (%s, %s, %s, %s, %s, %s, 'FINISHED', %s, %s, NOW())
-                                ON CONFLICT (id) DO NOTHING
+                                (id, league, country, home, away, kickoff, status, 
+                                 home_goals, away_goals, ht_home_goals, ht_away_goals, 
+                                 source_primary, updated_at)
+                                VALUES (%s, %s, %s, %s, %s, %s, 'FINISHED', %s, %s, %s, %s, 'football-data', NOW())
+                                ON CONFLICT (id) DO UPDATE SET
+                                    ht_home_goals = COALESCE(EXCLUDED.ht_home_goals, matches.ht_home_goals),
+                                    ht_away_goals = COALESCE(EXCLUDED.ht_away_goals, matches.ht_away_goals),
+                                    source_primary = COALESCE(matches.source_primary, EXCLUDED.source_primary)
                             """, (
                                 m["id"], name, m.get("area", {}).get("name", "International"),
-                                home, away, m["utcDate"], hg, ag
+                                home, away, m["utcDate"], hg, ag, ht_h, ht_a
                             ))
                             total_inserted += 1
                         except Exception as e:
@@ -4463,6 +4472,115 @@ async def run_import_bzzoiro_xg(limit: int = 200):
         traceback.print_exc()
     finally:
         _BZZOIRO_STATUS["running"] = False
+
+# ===== SYNC HT_GOALS (backfill half-time scores) =====
+
+_HT_SYNC_STATUS = {"running": False, "done": 0, "total": 0, "updated": 0, "not_found": 0, "errors": 0}
+
+@app.post("/admin/sync-ht-goals")
+async def sync_ht_goals(background_tasks: BackgroundTasks, days: int = 60):
+    """Backfill des ht_goals pour les matchs FINISHED qui n'en ont pas, via API FD."""
+    if _HT_SYNC_STATUS.get("running"):
+        return {"status": "already_running", "progress": _HT_SYNC_STATUS}
+    background_tasks.add_task(run_sync_ht_goals, days)
+    return {"status": "started", "message": f"Sync ht_goals sur {days} jours"}
+
+@app.get("/admin/sync-ht-status")
+def sync_ht_status():
+    return _HT_SYNC_STATUS
+
+
+async def run_sync_ht_goals(days: int = 60):
+    global _HT_SYNC_STATUS
+    _HT_SYNC_STATUS = {"running": True, "done": 0, "total": 0, "updated": 0, "not_found": 0, "errors": 0}
+
+    try:
+        # 1. Compter les matchs à backfiller
+        since = (date.today() - timedelta(days=days)).isoformat()
+        conn = db(); c = conn.cursor()
+        c.execute("""
+            SELECT COUNT(*) as nb FROM matches
+            WHERE status = 'FINISHED'
+              AND home_goals IS NOT NULL
+              AND ht_home_goals IS NULL
+              AND SUBSTRING(kickoff, 1, 10) >= %s
+              AND id < 1000000
+        """, (since,))
+        total = c.fetchone()["nb"]
+        c.close(); conn.close()
+
+        _HT_SYNC_STATUS["total"] = total
+        print(f"=== Sync ht_goals : {total} matchs FD à backfiller sur {days}j ===")
+
+        if total == 0:
+            return
+
+        # 2. Fetch par compétition (groupé par code FD)
+        for code in COMPETITIONS:
+            if code in ["WC", "EC"]:
+                continue  # pas de matchs tous les jours
+
+            url = BASE_URL + "/competitions/" + code + "/matches"
+            params = {"dateFrom": since, "dateTo": date.today().isoformat(), "status": "FINISHED"}
+
+            try:
+                async with httpx.AsyncClient(timeout=30) as client:
+                    r = await client.get(url, headers=HEADERS, params=params)
+                    increment_count()
+
+                    if r.status_code != 200:
+                        print(f"  {code}: HTTP {r.status_code}")
+                        continue
+
+                    matches = r.json().get("matches", [])
+                    print(f"  {code}: {len(matches)} matchs FD FINISHED")
+
+                    conn = db(); c = conn.cursor()
+                    for m in matches:
+                        try:
+                            ht_h = m.get("score", {}).get("halfTime", {}).get("home")
+                            ht_a = m.get("score", {}).get("halfTime", {}).get("away")
+
+                            if ht_h is None or ht_a is None:
+                                _HT_SYNC_STATUS["not_found"] += 1
+                                _HT_SYNC_STATUS["done"] += 1
+                                continue
+
+                            c.execute("""
+                                UPDATE matches
+                                SET ht_home_goals = %s, ht_away_goals = %s
+                                WHERE id = %s
+                                  AND ht_home_goals IS NULL
+                            """, (ht_h, ht_a, m["id"]))
+
+                            if c.rowcount > 0:
+                                _HT_SYNC_STATUS["updated"] += 1
+                            else:
+                                _HT_SYNC_STATUS["not_found"] += 1
+                            _HT_SYNC_STATUS["done"] += 1
+                        except Exception as e:
+                            _HT_SYNC_STATUS["errors"] += 1
+                            print(f"    Erreur match {m.get('id')}: {e}")
+
+                    conn.commit(); c.close(); conn.close()
+
+            except Exception as e:
+                print(f"  Erreur {code}: {e}")
+                _HT_SYNC_STATUS["errors"] += 1
+
+            await asyncio.sleep(7)  # quota FD 10 req/min
+
+        print(f"=== Sync ht_goals terminée : "
+              f"updated={_HT_SYNC_STATUS['updated']} "
+              f"not_found={_HT_SYNC_STATUS['not_found']} "
+              f"errors={_HT_SYNC_STATUS['errors']} ===")
+
+    except Exception as e:
+        print(f"=== CRASH sync_ht_goals: {e} ===")
+        import traceback
+        traceback.print_exc()
+    finally:
+        _HT_SYNC_STATUS["running"] = False
 
 @app.get("/debug/fc-leagues")
 async def debug_fc_leagues():
