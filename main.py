@@ -2564,56 +2564,97 @@ def _build_all_tickets(all_picks, all_picks_raw=None):
 
 def _build_weekly_ticket(all_picks):
     """
-    Construit un ticket semaine avec TOUS les matchs éligibles.
-    - Prend tous les matchs des Top Teams (aucune limite par ligue).
-    - Pénalise les marchés déjà utilisés pour garantir la diversité.
+    Ticket semaine Safe-logic : garde le noyau "top teams" mais filtre les picks
+    comme le Safe quotidien (marchés _SAFE_MARKETS, proba effective ≥ 0.60).
+    Diversification : 1 pick/match, max 3 par groupe, max 3 par ligue.
     """
     if not all_picks:
         return []
-
-    # 1. Regrouper les picks par match unique
+    
+    # 1. Filtre marchés Safe uniquement
+    safe_picks = [p for p in all_picks if p["market"] in _SAFE_MARKETS]
+    
+    # 2. Filtre qualité
+    safe_picks = [
+        p for p in safe_picks
+        if _effective_proba(p) >= 0.60
+        and 1.20 <= p["cote"] <= 2.00
+    ]
+    
+    if len(safe_picks) < 3:
+        return []
+    
+    # 3. 1 pick par match (le meilleur selon proba_tri + pénalité fallback)
     by_match = {}
-    for p in all_picks:
-        # Au lieu de garder l'heure exacte, on garde juste la date
-        match_key = (p["home"].strip().lower(), p["away"].strip().lower(), p["kickoff"][:10])
-        by_match.setdefault(match_key, []).append(p)
-
+    for p in safe_picks:
+        mid = p["match_id"]
+        score = p.get("proba_tri", p.get("proba", 0))
+        if p.get("is_fallback", 0) == 1:
+            score *= 0.80
+        if mid not in by_match or score > by_match[mid][1]:
+            by_match[mid] = (p, score)
+    
+    candidates = [v[0] for v in by_match.values()]
+    
+    # 4. Diversification groupe + ligue
+    by_group = {}
+    by_league = {}
     selected = []
-    market_counts = {}
-
-    # 2. Parcourir TOUS les matchs
-    for match_key, picks_for_match in by_match.items():
-        
-        best_pick = None
-        best_score = -1.0
-
-        for p in picks_for_match:
-            cote = p.get("cote", 1.0)
-            if cote < 1.15:  # On évite juste les paris vraiment trop bas (ex: 1.05)
-                continue
-                
-            mk = p.get("market", "other")
-            count = market_counts.get(mk, 0)
-            
-            # Plus un marché est utilisé, plus son score baisse.
-            # Cela force l'algorithme à choisir un autre marché (ex: BTTS au lieu de -4.5)
-            score = _effective_proba(p) - (count * 0.05) 
-            
-            if score > best_score:
-                best_score = score
-                best_pick = p
-
-        # Si aucun pick n'a passé le filtre de cote, on prend le plus probable
-        if not best_pick and picks_for_match:
-            best_pick = max(picks_for_match, key=lambda x: x.get("proba", 0))
-
-        if best_pick:
-            selected.append(best_pick)
-            mk = best_pick.get("market", "other")
-            market_counts[mk] = market_counts.get(mk, 0) + 1
-
+    for p in sorted(candidates, key=lambda x: -_effective_proba(x)):
+        gr = p.get("group", "other")
+        lg = p.get("league", "?")
+        if by_group.get(gr, 0) >= 3:
+            continue
+        if by_league.get(lg, 0) >= 3:
+            continue
+        selected.append(p)
+        by_group[gr] = by_group.get(gr, 0) + 1
+        by_league[lg] = by_league.get(lg, 0) + 1
+    
     return selected
 
+def _build_weekly_value_safe(all_picks):
+    """
+    Ticket semaine Value Safe-logic : cible 15 avec cascade 4 niveaux.
+    - Même filtre qualité que le complet (_SAFE_MARKETS, proba ≥ 0.60)
+    - Cascade de cibles décroissantes pour garantir un ticket
+    - Fallback ultime : top 4 proba si aucune cascade ne passe
+    """
+    pool = _build_weekly_ticket(all_picks)
+    if len(pool) < 3:
+        return []
+    
+    # Cascade 4 niveaux (cible 15 → fallback 8)
+    levels = [
+        # (target, min_cote, max_cote, min_proba, min_n, max_n)
+        (15.0, 8.0,  25.0, 0.60, 3, 5),   # premium  → 3-5 picks, cote ~15
+        (12.0, 6.0,  30.0, 0.55, 3, 6),   # standard → 3-6 picks, cote ~12
+        (10.0, 5.0,  35.0, 0.50, 3, 7),   # light    → 3-7 picks, cote ~10
+        (8.0,  4.0,  40.0, 0.45, 2, 8),   # minimal  → 2-8 picks, cote ~8
+    ]
+    
+    for target, min_cote, max_cote, min_proba, min_n, max_n in levels:
+        picks = _build_ticket_optimized(
+            pool,
+            target_cote=target,
+            min_n=min_n, max_n=max_n,
+            min_proba=min_proba,
+            max_per_market=2,
+            max_per_group=3,
+            max_per_league=3,
+            min_cote=min_cote,
+            max_cote=max_cote,
+            max_fallbacks=1,
+        )
+        if picks and len(picks) >= min_n:
+            return picks
+    
+    # Fallback ultime : top 4 picks par proba effective
+    if len(pool) >= 4:
+        return sorted(pool, key=lambda p: -_effective_proba(p))[:4]
+    
+    return pool
+    
 def _check_won_markets(m):
     if m.get("status") != "FINISHED":
         return []
@@ -3261,8 +3302,19 @@ async def get_tickets_week():
     print(f"Ticket semaine : {len(best_picks)} picks retenus "
           f"(seuil confidence applique)")
 
-    # 7. Construire le ticket (1 pick par match, cote 1.2-1.6)
-    selected = _build_weekly_ticket(best_picks)    
+    # 7. Construire le ticket (Safe-logic filtré)
+    selected = _build_weekly_ticket(best_picks)
+    
+    if not selected:
+        return {
+            "week_start": today.isoformat(),
+            "week_end": week_later,
+            "total_eligible_matches": len(eligible),
+            "total_picks": 0,
+            "message": "Aucun pick Safe-logic cette semaine (proba < 0.60)",
+            "picks": [],
+        }
+    
     # 8. Enrichir avec évaluation
     match_map = {m["id"]: m for m in eligible}
     for p in selected:
@@ -3282,20 +3334,23 @@ async def get_tickets_week():
             p["result"] = "pending"
             p["reason"] = "Match introuvable"
             p["current_score"] = None
-
-    # 9. Statistiques
+    
+    # 9. Statistiques enrichies
     joint = 1.0
     for p in selected:
         joint *= p["proba"]
-
+    
     markets_used = {}
     leagues_used = {}
+    fallback_count = 0
     for p in selected:
         mk = p.get("market", "?")
         markets_used[mk] = markets_used.get(mk, 0) + 1
         lg = p.get("league", "?")
         leagues_used[lg] = leagues_used.get(lg, 0) + 1
-
+        if p.get("is_fallback", 0) == 1:
+            fallback_count += 1
+    
     return {
         "week_start": today.isoformat(),
         "week_end": week_later,
@@ -3303,6 +3358,8 @@ async def get_tickets_week():
         "total_picks": len(selected),
         "total_cote": _calc_total_cote(selected),
         "joint_prob_pct": round(joint * 100, 4),
+        "fallback_count": fallback_count,
+        "logic": "safe-weekly (top teams + _SAFE_MARKETS + proba ≥ 0.60)",
         "picks": selected,
         "markets_used": markets_used,
         "leagues_used": leagues_used,
@@ -3388,25 +3445,19 @@ async def get_tickets_week_value():
         except Exception as e:
             print(f"Erreur picks match {m.get('id')}: {e}")
 
-    # 5. Construction du ticket "Value" via la fonction intelligente
-    # On cherche une cote de 300 avec max 15 picks, en privilégiant les probas > 50%
-    value_selected = _build_ticket_optimized(
-        all_picks,
-        target_cote=150.0,
-        min_n=6, max_n=10,
-        min_proba=0.52,
-        max_per_market=2,
-        max_per_group=3,
-        max_per_league=3,
-        max_cote=300.0,
-    )
-
-    # Sécurité : si l'algo n'a pas trouvé assez de picks, on prend les meilleurs dispos
-    if len(value_selected) < 5:
-        all_picks.sort(key=lambda x: -x.get("proba", 0))
-        value_selected = all_picks[:12]
-
-    # 6. Enrichissement et formatage
+        # 5. Construction du ticket "Value Safe-logic" (cible 15)
+    value_selected = _build_weekly_value_safe(all_picks)
+    
+    if not value_selected:
+        return {
+            "week_start": today.isoformat(),
+            "week_end": week_later,
+            "total_picks": 0,
+            "message": "Aucun pick Safe-logic cette semaine",
+            "picks": [],
+        }
+    
+    # 6. Enrichissement
     match_map = {m["id"]: m for m in eligible}
     for p in value_selected:
         match = match_map.get(p["match_id"])
@@ -3421,26 +3472,31 @@ async def get_tickets_week_value():
                 p["result"] = "pending"
                 p["reason"] = ""
                 p["current_score"] = None
-
+    
+    # 7. Statistiques enrichies
     joint = 1.0
+    fallback_count = 0
     for p in value_selected:
         joint *= p["proba"]
-        
+        if p.get("is_fallback", 0) == 1:
+            fallback_count += 1
+    
     markets_used = {}
     for p in value_selected:
         mk = p.get("market", "?")
         markets_used[mk] = markets_used.get(mk, 0) + 1
-
+    
     return {
         "week_start": today.isoformat(),
         "week_end": week_later,
         "total_picks": len(value_selected),
         "total_cote": _calc_total_cote(value_selected),
         "joint_prob_pct": round(joint * 100, 2),
+        "fallback_count": fallback_count,
+        "logic": "safe-weekly-value (cascade 4 niveaux, cible 15)",
         "picks": value_selected,
         "markets_used": markets_used,
     }
-
 @app.post("/admin/import-history")
 async def import_history(background_tasks: BackgroundTasks):
     """Télécharge l'historique (2024-2025) et l'insère dans PostgreSQL en arrière-plan."""
