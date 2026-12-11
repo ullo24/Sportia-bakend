@@ -2687,10 +2687,14 @@ def root():
     return {"status": "ok", "app": "SportIA Predict", "version": "3.0"}
 
 
-@app.api_route("/health", methods=["GET", "HEAD"], name="health")
-def health_check():
+@app.get("/health", name="health_get")
+def health_check_get():
     return {"status": "ok"}
 
+@app.head("/health", name="health_head")
+def health_check_head():
+    return {"status": "ok"}
+    
 @app.get("/quota")
 def quota():
     used = get_today_count()
@@ -4484,6 +4488,117 @@ async def run_import_bzzoiro_xg(limit: int = 200):
 # ===== SYNC HT_GOALS (backfill half-time scores) =====
 
 _HT_SYNC_STATUS = {"running": False, "done": 0, "total": 0, "updated": 0, "not_found": 0, "errors": 0}
+
+# ===== ENRICH UECL TIMES (via Bzzoiro) =====
+
+_UEWL_ENRICH_STATUS = {"running": False, "updated": 0, "not_found": 0}
+
+@app.post("/admin/enrich-uecl-times")
+async def enrich_uecl_times(background_tasks: BackgroundTasks):
+    """Enrichit les 36 matchs Conference League à 00:00 via Bzzoiro."""
+    if _UEWL_ENRICH_STATUS.get("running"):
+        return {"status": "already_running", "progress": _UEWL_ENRICH_STATUS}
+    background_tasks.add_task(run_enrich_uecl_times)
+    return {"status": "started"}
+
+@app.get("/admin/enrich-uecl-status")
+def enrich_uecl_status():
+    return _UEWL_ENRICH_STATUS
+
+
+async def run_enrich_uecl_times():
+    global _UEWL_ENRICH_STATUS
+    _UEWL_ENRICH_STATUS = {"running": True, "updated": 0, "not_found": 0}
+
+    try:
+        # 1. Récupère les 36 matchs UECL à 00:00
+        conn = db(); c = conn.cursor()
+        c.execute("""
+            SELECT id, home, away, SUBSTRING(kickoff, 1, 10) as match_date
+            FROM matches
+            WHERE status IN ('SCHEDULED', 'TIMED')
+              AND league = 'Conference League'
+              AND kickoff LIKE '%T00:00:00'
+              AND id >= 1000000000 AND id < 2000000000
+        """)
+        rows = c.fetchall()
+        c.close(); conn.close()
+
+        print(f"=== Enrich UECL : {len(rows)} matchs à enrichir ===")
+        if not rows:
+            return
+
+        # 2. Group par date
+        from collections import defaultdict
+        by_date = defaultdict(list)
+        for r in rows:
+            by_date[r["match_date"]].append(r)
+
+        headers = {"Authorization": f"Token {BZZOIRO_API_KEY}"}
+
+        async with httpx.AsyncClient(timeout=20) as client:
+            for d, date_rows in sorted(by_date.items(), reverse=True):
+                from datetime import datetime as dt
+                d_obj = dt.strptime(d, "%Y-%m-%d").date()
+
+                # ±1j pour couvrir fuseau UTC
+                r = await client.get(
+                    f"{BZZOIRO_BASE_URL}/events/",
+                    headers=headers,
+                    params={
+                        "date_from": (d_obj - timedelta(days=1)).isoformat(),
+                        "date_to": (d_obj + timedelta(days=1)).isoformat(),
+                        "limit": 300
+                    }
+                )
+                if r.status_code != 200:
+                    print(f"   {d}: Bzzoiro HTTP {r.status_code}")
+                    continue
+
+                events = r.json().get("results", [])
+                print(f"   {d}: {len(events)} events Bzzoiro pour {len(date_rows)} matchs UECL")
+
+                for row in date_rows:
+                    home_norm = _normalize_team(row["home"])
+                    away_norm = _normalize_team(row["away"])
+                    best_score = 0.0
+                    best_ev = None
+                    for ev in events:
+                        ev_home = _normalize_team(ev.get("home_team", ""))
+                        ev_away = _normalize_team(ev.get("away_team", ""))
+                        score = (_fuzzy_match(home_norm, ev_home) + _fuzzy_match(away_norm, ev_away)) / 2
+                        if score > best_score:
+                            best_score = score
+                            best_ev = ev
+
+                    if not best_ev or best_score < 0.75:
+                        _UEWL_ENRICH_STATUS["not_found"] += 1
+                        continue
+
+                    ev_start = (best_ev.get("start_time") 
+                                or best_ev.get("date") 
+                                or best_ev.get("utc_date"))
+                    if not ev_start or "T" not in str(ev_start):
+                        _UEWL_ENRICH_STATUS["not_found"] += 1
+                        continue
+
+                    conn = db(); c = conn.cursor()
+                    c.execute("UPDATE matches SET kickoff = %s WHERE id = %s", 
+                              (ev_start, row["id"]))
+                    conn.commit(); c.close(); conn.close()
+                    _UEWL_ENRICH_STATUS["updated"] += 1
+                    await asyncio.sleep(0.1)
+
+                await asyncio.sleep(0.3)
+
+        print(f"=== Enrich UECL terminée : updated={_UEWL_ENRICH_STATUS['updated']}, "
+              f"not_found={_UEWL_ENRICH_STATUS['not_found']} ===")
+
+    except Exception as e:
+        print(f"=== CRASH enrich_uecl_times: {e} ===")
+        import traceback; traceback.print_exc()
+    finally:
+        _UEWL_ENRICH_STATUS["running"] = False
 
 @app.post("/admin/sync-ht-goals")
 async def sync_ht_goals(background_tasks: BackgroundTasks, days: int = 60):
