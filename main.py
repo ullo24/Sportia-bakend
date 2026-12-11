@@ -939,14 +939,22 @@ def convert_footballcharts_to_internal(fixtures: list, league_code: str, league_
             if isinstance(home, dict): home = home.get("name", "?")
             if isinstance(away, dict): away = away.get("name", "?")
                 
-            # 👈 AJOUT DE match_date ICI
-            kickoff = (f.get("match_date") or f.get("kickoff_utc") or f.get("kickoff") or f.get("date") or f.get("datetime") or f.get("start_time"))
-            
+            # ✅ FIX heures : priorise les champs contenant une heure réelle
+            kickoff = (
+                f.get("kickoff_utc") or f.get("kickoff")
+                or f.get("datetime") or f.get("start_time")
+                or f.get("match_date") or f.get("date")
+            )
             if not kickoff: 
                 continue
                 
             if isinstance(kickoff, str) and "T" not in kickoff:
-                kickoff = kickoff + "T00:00:00"
+                # Essaie de concaténer avec un champ time séparé
+                time_field = f.get("time") or f.get("start_time") or f.get("kickoff_time")
+                if time_field and ":" in str(time_field):
+                    kickoff = f"{kickoff}T{time_field}"
+                else:
+                    kickoff = kickoff + "T00:00:00"
                 
             slug = f.get("slug") or f.get("id") or f"{league_code}-{home}-{away}-{kickoff[:10]}"
             
@@ -4586,6 +4594,53 @@ async def run_sync_ht_goals(days: int = 60):
         traceback.print_exc()
     finally:
         _HT_SYNC_STATUS["running"] = False
+
+@app.get("/debug/raw-payloads")
+async def debug_raw_payloads():
+    """Affiche les payloads bruts (1 sample) par source pour diagnostiquer les dates/heures."""
+    out = {}
+    
+    # --- Zafronix MLS ---
+    try:
+        headers = {"X-API-Key": ZAFRONIX_API_KEY}
+        async with httpx.AsyncClient(timeout=15) as client:
+            r = await client.get(f"{ZAFRONIX_BASE_URL_MLS}/matches", headers=headers, params={"season": 2025})
+            data = r.json()
+            events = data if isinstance(data, list) else (data.get("matches") or data.get("data") or [])
+            out["zafronix_mls"] = {
+                "status_code": r.status_code,
+                "sample_keys": list(events[0].keys()) if events else [],
+                "sample_date_fields": {
+                    k: events[0].get(k) for k in ["utcDate", "kickoffUtc", "date", "dateEvent", 
+                                                    "time", "strTime", "startTime", "kickoffTime", 
+                                                    "eventTime", "kickoff_time"]
+                } if events else {}
+            }
+    except Exception as e:
+        out["zafronix_mls"] = {"error": str(e)}
+    
+    # --- Goal API ARG ---
+    try:
+        headers = {"Authorization": f"Bearer {GOAL_API_KEY}"}
+        async with httpx.AsyncClient(timeout=15) as client:
+            r = await client.get(f"{GOAL_API_BASE_URL}/leagues/{GOAL_API_LEAGUES['ARG']}/fixtures",
+                                  headers=headers, params={"limit": 1})
+            data = r.json()
+            fixtures = data.get("data", [])
+            if isinstance(fixtures, dict):
+                fixtures = fixtures.get("fixtures", [])
+            out["goal_api_arg"] = {
+                "status_code": r.status_code,
+                "sample_keys": list(fixtures[0].keys()) if fixtures else [],
+                "sample_date_fields": {
+                    k: fixtures[0].get(k) for k in ["kickoffUtc", "kickoffUtcDate", "matchDate",
+                                                     "startTime", "kickoffTime", "time"]
+                } if fixtures else {}
+            }
+    except Exception as e:
+        out["goal_api_arg"] = {"error": str(e)}
+    
+    return out
 
 @app.get("/debug/fc-leagues")
 async def debug_fc_leagues():
