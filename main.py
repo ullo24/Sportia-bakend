@@ -4763,3 +4763,88 @@ async def debug_fc_leagues():
     async with httpx.AsyncClient(timeout=20) as client:
         r = await client.get(f"{FC_BASE_URL}/leagues/", headers=headers)
         return r.json()
+
+@app.get("/debug/uecl-vs-bzzoiro")
+async def debug_uecl_vs_bzzoiro():
+    """Compare les 36 matchs UECL à 00:00 avec ce que Bzzoiro retourne."""
+    out = {"uecl_matches": [], "bzzoiro_events": [], "matching_scores": []}
+    
+    # 1. Récupère les matchs UECL
+    conn = db(); c = conn.cursor()
+    c.execute("""
+        SELECT id, home, away, SUBSTRING(kickoff, 1, 10) as match_date
+        FROM matches
+        WHERE status IN ('SCHEDULED', 'TIMED')
+          AND league = 'Conference League'
+          AND kickoff LIKE '%T00:00:00'
+          AND id >= 1000000000 AND id < 2000000000
+        ORDER BY kickoff ASC
+        LIMIT 5
+    """)
+    rows = c.fetchall()
+    c.close(); conn.close()
+    
+    out["uecl_matches"] = [dict(r) for r in rows]
+    if not rows:
+        return out
+    
+    # 2. Fetch Bzzoiro pour la 1ère date
+    first_date = rows[0]["match_date"]
+    from datetime import datetime as dt
+    d_obj = dt.strptime(first_date, "%Y-%m-%d").date()
+    
+    headers = {"Authorization": f"Token {BZZOIRO_API_KEY}"}
+    async with httpx.AsyncClient(timeout=20) as client:
+        r = await client.get(
+            f"{BZZOIRO_BASE_URL}/events/",
+            headers=headers,
+            params={
+                "date_from": (d_obj - timedelta(days=2)).isoformat(),
+                "date_to": (d_obj + timedelta(days=2)).isoformat(),
+                "limit": 500
+            }
+        )
+        if r.status_code != 200:
+            return {"error": f"Bzzoiro HTTP {r.status_code}"}
+        
+        events = r.json().get("results", [])
+        
+        # Filtre les events UECL
+        uecl_events = [e for e in events if "conference" in (e.get("competition") or e.get("league") or "").lower()]
+        out["bzzoiro_events"] = [
+            {
+                "id": e.get("id"),
+                "home_team": e.get("home_team"),
+                "away_team": e.get("away_team"),
+                "date": e.get("date"),
+                "start_time": e.get("start_time"),
+                "competition": e.get("competition") or e.get("league")
+            }
+            for e in (uecl_events if uecl_events else events[:10])
+        ]
+    
+    # 3. Calcule les scores de fuzzy matching pour chaque match
+    for row in rows:
+        home_norm = _normalize_team(row["home"])
+        away_norm = _normalize_team(row["away"])
+        best_score = 0.0
+        best_match = None
+        for ev in events:
+            ev_home = _normalize_team(ev.get("home_team", ""))
+            ev_away = _normalize_team(ev.get("away_team", ""))
+            score = (_fuzzy_match(home_norm, ev_home) + _fuzzy_match(away_norm, ev_away)) / 2
+            if score > best_score:
+                best_score = score
+                best_match = {
+                    "bzzoiro_home": ev.get("home_team"),
+                    "bzzoiro_away": ev.get("away_team"),
+                    "start_time": ev.get("start_time"),
+                    "date": ev.get("date")
+                }
+        out["matching_scores"].append({
+            "uecl": f"{row['home']} vs {row['away']}",
+            "best_score": round(best_score, 3),
+            "best_match": best_match
+        })
+    
+    return out
