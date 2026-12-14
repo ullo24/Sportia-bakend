@@ -2313,7 +2313,7 @@ _SAFE_MARKETS = {
     # Marchés des buts (over + BTTS)
     "+1.5", "+2.5", "-3.5",
     "BTTS", "BTTS+2.5",
-    "Dom. marque", "Ext. marque",
+   # "Dom. marque", "Ext. marque",
     # But en 1ère mi-temps
     "1MT",
     # Une équipe gagne au moins une MT
