@@ -335,6 +335,24 @@ def init_db():
     c.execute("ALTER TABLE matches ADD COLUMN IF NOT EXISTS xg_home_real DOUBLE PRECISION")
     c.execute("ALTER TABLE matches ADD COLUMN IF NOT EXISTS xg_away_real DOUBLE PRECISION")
     c.execute("ALTER TABLE matches ADD COLUMN IF NOT EXISTS source_primary TEXT")
+
+    c.execute("""
+        CREATE TABLE IF NOT EXISTS tickets_history (
+            id SERIAL PRIMARY KEY,
+            ticket_date TEXT NOT NULL,
+            ticket_type TEXT NOT NULL,
+            total_cote DOUBLE PRECISION,
+            joint_prob DOUBLE PRECISION,
+            count INTEGER,
+            fallback_count INTEGER DEFAULT 0,
+            picks JSONB NOT NULL,
+            created_at TIMESTAMP DEFAULT NOW(),
+            updated_at TIMESTAMP DEFAULT NOW(),
+            UNIQUE (ticket_date, ticket_type)
+        )
+    """)
+    c.execute("CREATE INDEX IF NOT EXISTS idx_tickets_history_date ON tickets_history(ticket_date DESC)")
+    c.execute("CREATE INDEX IF NOT EXISTS idx_tickets_history_type ON tickets_history(ticket_type)")
     
     conn.commit()
     c.close()
@@ -2982,6 +3000,42 @@ def get_leagues():
     conn.close()
     
     return [r["league"] for r in rows]
+
+def _save_tickets_snapshot(day: str, tickets: dict):
+    """Sauvegarde (UPSERT) les tickets d'un jour. Idempotent."""
+    conn = db(); c = conn.cursor()
+    now = datetime.now().isoformat()
+    saved = 0
+    try:
+        for ticket_type in ["safe", "medium_short", "medium_long", "risky"]:
+            t = tickets.get(ticket_type)
+            if not t or not t.get("picks"):
+                continue
+            picks_json = json.dumps(t["picks"], ensure_ascii=False, default=str)
+            c.execute("""
+                INSERT INTO tickets_history 
+                (ticket_date, ticket_type, total_cote, joint_prob, count, fallback_count, picks, created_at, updated_at)
+                VALUES (%s, %s, %s, %s, %s, %s, %s::jsonb, %s, %s)
+                ON CONFLICT (ticket_date, ticket_type) DO UPDATE SET
+                    total_cote = EXCLUDED.total_cote,
+                    joint_prob = EXCLUDED.joint_prob,
+                    count = EXCLUDED.count,
+                    fallback_count = EXCLUDED.fallback_count,
+                    picks = EXCLUDED.picks,
+                    updated_at = EXCLUDED.updated_at
+            """, (
+                day, ticket_type,
+                t.get("total_cote"), t.get("joint_prob"),
+                t.get("count"), t.get("fallback_count", 0),
+                picks_json, now, now
+            ))
+            saved += 1
+        conn.commit()
+    except Exception as e:
+        print(f"⚠️ Erreur save_tickets_snapshot({day}): {e}")
+    finally:
+        c.close(); conn.close()
+    return saved
     
 @app.get("/tickets/{day}")
 async def get_tickets(day: str):
@@ -3061,6 +3115,32 @@ async def get_tickets(day: str):
         medium_short = enrich(medium_short)
         medium_long = enrich(medium_long)
         risky = enrich(risky)
+        # ✅ Snapshot automatique pour l'historique
+        try:
+            result_for_save = {
+                "safe": {"total_cote": _calc_total_cote(safe), "joint_prob": 1.0 * 1,
+                         "count": len(safe), "fallback_count": sum(1 for p in safe if p.get("is_fallback")),
+                         "picks": safe},
+                "medium_short": {"total_cote": _calc_total_cote(medium_short), "joint_prob": 1.0,
+                                  "count": len(medium_short), "fallback_count": sum(1 for p in medium_short if p.get("is_fallback")),
+                                  "picks": medium_short},
+                "medium_long": {"total_cote": _calc_total_cote(medium_long), "joint_prob": 1.0,
+                                 "count": len(medium_long), "fallback_count": sum(1 for p in medium_long if p.get("is_fallback")),
+                                 "picks": medium_long},
+                "risky": {"total_cote": _calc_total_cote(risky), "joint_prob": 1.0,
+                           "count": len(risky), "fallback_count": sum(1 for p in risky if p.get("is_fallback")),
+                           "picks": risky},
+            }
+            # Recalcul joint_prob pour chaque ticket
+            for k, t in result_for_save.items():
+                if t["picks"]:
+                    jp = 1.0
+                    for p in t["picks"]:
+                        jp *= p.get("proba", 0)
+                    t["joint_prob"] = round(jp, 6)
+            _save_tickets_snapshot(day, result_for_save)
+        except Exception as e:
+            print(f"⚠️ Snapshot get_tickets({day}): {e}")
         return {
             "date": day,
             "safe":         {"name": "Ticket Safe", **_summarize_ticket(safe)},            "medium":       {"name": "Ticket Medium Short", **_summarize_ticket(medium_short)},
@@ -4667,6 +4747,243 @@ async def sync_ht_goals(background_tasks: BackgroundTasks, days: int = 60):
 @app.get("/admin/sync-ht-status")
 def sync_ht_status():
     return _HT_SYNC_STATUS
+
+@app.post("/admin/snapshot-tickets")
+async def admin_snapshot_tickets(background_tasks: BackgroundTasks, days: int = 7):
+    """Capture les tickets pour les N derniers jours (rattrapage)."""
+    background_tasks.add_task(run_snapshot_tickets, days)
+    return {"status": "started", "days": days}
+
+
+async def run_snapshot_tickets(days: int = 7):
+    today = date.today()
+    for i in range(1, days + 1):
+        day_str = (today - timedelta(days=i)).isoformat()
+        try:
+            # On appelle get_tickets (qui snapshot auto)
+            result = await get_tickets(day_str)
+            if result and not result.get("error"):
+                n = sum(1 for k in ["safe", "medium_short", "medium_long", "risky"]
+                        if result.get(k, {}).get("count", 0) > 0)
+                print(f"  {day_str}: {n} tickets snapshottés")
+            else:
+                print(f"  {day_str}: {result.get('error', 'inconnu')}")
+        except Exception as e:
+            print(f"  {day_str}: erreur {e}")
+
+@app.get("/tickets-history/{day}")
+def get_tickets_history(day: str):
+    """Retourne les tickets snapshottés d'un jour avec évaluation à jour."""
+    conn = db(); c = conn.cursor()
+    c.execute("""
+        SELECT * FROM tickets_history
+        WHERE ticket_date = %s
+        ORDER BY ticket_type
+    """, (day,))
+    rows = c.fetchall()
+    c.close(); conn.close()
+    
+    if not rows:
+        return {"error": "Aucun ticket enregistré pour cette date", "date": day}
+    
+    # Récupère les matchs pour évaluer les picks
+    match_ids = set()
+    tickets_data = {}
+    for r in rows:
+        picks = r["picks"] if isinstance(r["picks"], list) else json.loads(r["picks"])
+        tickets_data[r["ticket_type"]] = {
+            "total_cote": r["total_cote"],
+            "joint_prob": r["joint_prob"],
+            "count": r["count"],
+            "fallback_count": r["fallback_count"],
+            "picks": picks,
+            "created_at": r["created_at"].isoformat() if r["created_at"] else None,
+        }
+        for p in picks:
+            match_ids.add(p.get("match_id"))
+    
+    # Charge les matchs actuels
+    match_map = {}
+    if match_ids:
+        conn = db(); c = conn.cursor()
+        c.execute("SELECT * FROM matches WHERE id = ANY(%s)", (list(match_ids),))
+        for row in c.fetchall():
+            match_map[row["id"]] = dict(row)
+        c.close(); conn.close()
+    
+    # Évalue chaque ticket à la volée
+    for ticket_type, t in tickets_data.items():
+        won_count = 0
+        lost_count = 0
+        pending_count = 0
+        evaluated_picks = []
+        for p in t["picks"]:
+            m = match_map.get(p.get("match_id"))
+            if not m:
+                ev = {"result": "pending", "reason": "Match introuvable", "current_score": None}
+            else:
+                ev = _evaluate_pick(p, m)
+            
+            p_eval = dict(p)
+            p_eval["result"] = ev["result"]
+            p_eval["reason"] = ev["reason"]
+            p_eval["current_score"] = ev["current_score"]
+            evaluated_picks.append(p_eval)
+            
+            if ev["result"] == "won":
+                won_count += 1
+            elif ev["result"] == "lost":
+                lost_count += 1
+            else:
+                pending_count += 1
+        
+        # Résultat global
+        if lost_count > 0:
+            result = "lost"
+        elif pending_count > 0:
+            result = "pending"
+        elif won_count == len(t["picks"]) and len(t["picks"]) > 0:
+            result = "won"
+        else:
+            result = "pending"
+        
+        t["result"] = result
+        t["won_count"] = won_count
+        t["lost_count"] = lost_count
+        t["pending_count"] = pending_count
+        t["picks"] = evaluated_picks
+    
+    return {
+        "date": day,
+        "tickets": tickets_data,
+        "summary": {
+            "safe": tickets_data.get("safe", {}).get("result", "absent"),
+            "medium_short": tickets_data.get("medium_short", {}).get("result", "absent"),
+            "medium_long": tickets_data.get("medium_long", {}).get("result", "absent"),
+            "risky": tickets_data.get("risky", {}).get("result", "absent"),
+        }
+    }
+
+@app.get("/tickets-stats")
+def get_tickets_stats(from_date: str = None, to_date: str = None, ticket_type: str = None):
+    """
+    Statistiques agrégées sur une période.
+    Ex: GET /tickets-stats?from_date=2026-12-01&to_date=2026-12-15
+    """
+    if not from_date:
+        from_date = (date.today() - timedelta(days=30)).isoformat()
+    if not to_date:
+        to_date = date.today().isoformat()
+    
+    conn = db(); c = conn.cursor()
+    query = """
+        SELECT * FROM tickets_history
+        WHERE ticket_date BETWEEN %s AND %s
+    """
+    params = [from_date, to_date]
+    if ticket_type:
+        query += " AND ticket_type = %s"
+        params.append(ticket_type)
+    query += " ORDER BY ticket_date DESC, ticket_type"
+    
+    c.execute(query, tuple(params))
+    rows = c.fetchall()
+    c.close(); conn.close()
+    
+    if not rows:
+        return {"error": "Aucun ticket trouvé sur cette période", "period": {"from": from_date, "to": to_date}}
+    
+    # Charge tous les matchs nécessaires
+    match_ids = set()
+    for r in rows:
+        picks = r["picks"] if isinstance(r["picks"], list) else json.loads(r["picks"])
+        for p in picks:
+            match_ids.add(p.get("match_id"))
+    
+    match_map = {}
+    if match_ids:
+        conn = db(); c = conn.cursor()
+        c.execute("SELECT * FROM matches WHERE id = ANY(%s)", (list(match_ids),))
+        for row in c.fetchall():
+            match_map[row["id"]] = dict(row)
+        c.close(); conn.close()
+    
+    # Stats par type
+    stats = {}
+    for r in rows:
+        tt = r["ticket_type"]
+        if tt not in stats:
+            stats[tt] = {"total": 0, "won": 0, "lost": 0, "pending": 0,
+                         "joint_probs": [], "cotes": [], "details": []}
+        
+        picks = r["picks"] if isinstance(r["picks"], list) else json.loads(r["picks"])
+        
+        won_c = lost_c = pending_c = 0
+        for p in picks:
+            m = match_map.get(p.get("match_id"))
+            if not m:
+                pending_c += 1
+                continue
+            ev = _evaluate_pick(p, m)
+            if ev["result"] == "won":
+                won_c += 1
+            elif ev["result"] == "lost":
+                lost_c += 1
+            else:
+                pending_c += 1
+        
+        if lost_c > 0:
+            result = "lost"
+            stats[tt]["lost"] += 1
+        elif pending_c > 0:
+            result = "pending"
+            stats[tt]["pending"] += 1
+        elif won_c == len(picks) and len(picks) > 0:
+            result = "won"
+            stats[tt]["won"] += 1
+        else:
+            result = "pending"
+            stats[tt]["pending"] += 1
+        
+        stats[tt]["total"] += 1
+        if r["joint_prob"]:
+            stats[tt]["joint_probs"].append(r["joint_prob"])
+        if r["total_cote"]:
+            stats[tt]["cotes"].append(r["total_cote"])
+        stats[tt]["details"].append({
+            "date": r["ticket_date"],
+            "result": result,
+            "total_cote": r["total_cote"],
+            "count": r["count"],
+            "fallback_count": r["fallback_count"],
+        })
+    
+    # Calcule les taux
+    output = {}
+    for tt, s in stats.items():
+        evaluable = s["won"] + s["lost"]
+        taux_reel = (s["won"] / evaluable * 100) if evaluable > 0 else 0
+        joint_moy = (sum(s["joint_probs"]) / len(s["joint_probs"]) * 100) if s["joint_probs"] else 0
+        cote_moy = (sum(s["cotes"]) / len(s["cotes"])) if s["cotes"] else 0
+        
+        output[tt] = {
+            "total": s["total"],
+            "won": s["won"],
+            "lost": s["lost"],
+            "pending": s["pending"],
+            "evaluable": evaluable,
+            "taux_reel_pct": round(taux_reel, 2),
+            "joint_prob_moy_pct": round(joint_moy, 2),
+            "cote_moy": round(cote_moy, 2),
+            "ecart_pct": round(taux_reel - joint_moy, 2),
+            "details": sorted(s["details"], key=lambda x: x["date"], reverse=True),
+        }
+    
+    return {
+        "period": {"from": from_date, "to": to_date},
+        "ticket_type_filter": ticket_type or "all",
+        "stats": output,
+    }
 
 
 async def run_sync_ht_goals(days: int = 60):
