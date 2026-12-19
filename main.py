@@ -236,6 +236,7 @@ async def lifespan(app: FastAPI):
     scheduler.add_job(flag_scheduled_fallbacks_job, "cron", hour=6, minute=15)
     scheduler.add_job(daily_pipeline, "cron", hour=12, minute=0)
     scheduler.add_job(flag_scheduled_fallbacks_job, "cron", hour=12, minute=15)
+    scheduler.add_job(sync_recent_days, "cron", hour=4, minute=0, kwargs={"days_back": 3})
     scheduler.start()
     asyncio.create_task(daily_pipeline())
     yield
@@ -1690,9 +1691,174 @@ async def daily_pipeline():
         conn.close()    # 👈 4. On ferme la connexion
         print(str(inserted) + " matchs enregistres")
         mark_free_access()
+
+        print(str(inserted) + " matchs enregistres")
+        mark_free_access()
+        
+ # ✅ Sync backward : mettre à jour les statuts des matchs des 3 derniers jours
+        try:
+            await sync_recent_days(days_back=3)
+        except Exception as e:
+            print(f"⚠️ sync_recent_days: {e}")
     finally:
         _PIPELINE_RUNNING = False
         print("=== Pipeline termine ===")
+
+async def sync_recent_days(days_back: int = 3):
+    """
+    Re-fetch les N derniers jours pour mettre à jour statuts + scores.
+    Couvre les 4 sources : FD, FC, Goal API, Zafronix.
+    """
+    today = date.today()
+    date_from = (today - timedelta(days=days_back)).isoformat()
+    date_to = today.isoformat()
+    
+    updated = 0
+    total_fetched = 0
+    
+    print(f"=== Sync recent days : {date_from} → {date_to} ({days_back}j) ===")
+    
+    # ─── 1. FOOTBALL-DATA ───
+    for code in COMPETITIONS:
+        try:
+            matches = await fetch_competition_matches(code, date_from, date_to)
+            total_fetched += len(matches)
+            for m in matches:
+                status_raw = m.get("status", "SCHEDULED")
+                home_goals = m.get("score", {}).get("fullTime", {}).get("home")
+                away_goals = m.get("score", {}).get("fullTime", {}).get("away")
+                ht_home = m.get("score", {}).get("halfTime", {}).get("home")
+                ht_away = m.get("score", {}).get("halfTime", {}).get("away")
+                
+                if status_raw == "SCHEDULED" and home_goals is None:
+                    continue  # rien à update
+                
+                conn = db(); c = conn.cursor()
+                c.execute("""
+                    UPDATE matches 
+                    SET status = %s,
+                        home_goals = COALESCE(%s, home_goals),
+                        away_goals = COALESCE(%s, away_goals),
+                        ht_home_goals = COALESCE(%s, ht_home_goals),
+                        ht_away_goals = COALESCE(%s, ht_away_goals),
+                        updated_at = %s
+                    WHERE id = %s
+                """, (status_raw, home_goals, away_goals, ht_home, ht_away,
+                      datetime.now().isoformat(), m["id"]))
+                if c.rowcount > 0:
+                    updated += 1
+                conn.commit(); c.close(); conn.close()
+        except Exception as e:
+            print(f"  FD sync {code}: {e}")
+        await asyncio.sleep(7)  # quota FD
+    
+    # ─── 2. FOOTBALL-CHARTS ───
+    for code, league_key in FC_LEAGUES.items():
+        try:
+            # Force refresh cache : on bypass le cache en appelant l'API directement
+            fixtures = await fetch_footballcharts_fixtures(league_key, date_from, date_to)
+            converted = convert_footballcharts_to_internal(fixtures, code, code)
+            total_fetched += len(converted)
+            
+            for m in converted:
+                status_raw = m.get("status", "SCHEDULED")
+                home_goals = m.get("score", {}).get("fullTime", {}).get("home")
+                away_goals = m.get("score", {}).get("fullTime", {}).get("away")
+                
+                # FC met status FINISHED si le score est renseigné
+                if home_goals is not None and away_goals is not None:
+                    status_raw = "FINISHED"
+                
+                conn = db(); c = conn.cursor()
+                c.execute("""
+                    UPDATE matches 
+                    SET status = %s,
+                        home_goals = COALESCE(%s, home_goals),
+                        away_goals = COALESCE(%s, away_goals),
+                        updated_at = %s
+                    WHERE id = %s
+                """, (status_raw, home_goals, away_goals,
+                      datetime.now().isoformat(), m["id"]))
+                if c.rowcount > 0:
+                    updated += 1
+                conn.commit(); c.close(); conn.close()
+        except Exception as e:
+            print(f"  FC sync {code}: {e}")
+        await asyncio.sleep(1)
+    
+    # ─── 3. GOAL API ───
+    for code, league_id in GOAL_API_LEAGUES.items():
+        try:
+            fixtures = await fetch_goal_api_fixtures(league_id, date_from, date_to)
+            converted = convert_goal_api_to_internal(fixtures, code, code)
+            total_fetched += len(converted)
+            
+            for m in converted:
+                status_raw = m.get("status", "SCHEDULED")
+                home_goals = m.get("score", {}).get("fullTime", {}).get("home")
+                away_goals = m.get("score", {}).get("fullTime", {}).get("away")
+                
+                conn = db(); c = conn.cursor()
+                c.execute("""
+                    UPDATE matches 
+                    SET status = %s,
+                        home_goals = COALESCE(%s, home_goals),
+                        away_goals = COALESCE(%s, away_goals),
+                        updated_at = %s
+                    WHERE id = %s
+                """, (status_raw, home_goals, away_goals,
+                      datetime.now().isoformat(), m["id"]))
+                if c.rowcount > 0:
+                    updated += 1
+                conn.commit(); c.close(); conn.close()
+        except Exception as e:
+            print(f"  Goal API sync {code}: {e}")
+        await asyncio.sleep(1)
+    
+    # ─── 4. ZAFRONIX (EL, UECL, MLS, UNL) ───
+    if ZAFRONIX_API_KEY:
+        season = today.year
+        if today.month < 7:
+            season -= 1
+        
+        zaf_sources = [
+            (fetch_zafronix_europa_league, "EL", "Europa League"),
+            (fetch_zafronix_conference_league, "UECL", "Conference League"),
+            (fetch_zafronix_mls, "MLS", "Major League Soccer"),
+            (fetch_zafronix_nations_league, "UNL", "UEFA Nations League"),
+        ]
+        
+        for fetch_fn, code, name in zaf_sources:
+            try:
+                events = await fetch_fn(season, date_from, date_to)
+                converted = convert_zafronix_to_internal(events, code, name)
+                total_fetched += len(converted)
+                
+                for m in converted:
+                    status_raw = m.get("status", "SCHEDULED")
+                    home_goals = m.get("score", {}).get("fullTime", {}).get("home")
+                    away_goals = m.get("score", {}).get("fullTime", {}).get("away")
+                    
+                    conn = db(); c = conn.cursor()
+                    c.execute("""
+                        UPDATE matches 
+                        SET status = %s,
+                            home_goals = COALESCE(%s, home_goals),
+                            away_goals = COALESCE(%s, away_goals),
+                            updated_at = %s
+                        WHERE id = %s
+                    """, (status_raw, home_goals, away_goals,
+                          datetime.now().isoformat(), m["id"]))
+                    if c.rowcount > 0:
+                        updated += 1
+                    conn.commit(); c.close(); conn.close()
+            except Exception as e:
+                print(f"  Zafronix sync {name}: {e}")
+            await asyncio.sleep(1)
+    
+    print(f"=== Sync recent days terminée : {updated} matchs mis à jour / {total_fetched} fetched ===")
+
+
 
 
 def mark_free_access():
@@ -5136,6 +5302,12 @@ async def debug_fc_leagues():
     async with httpx.AsyncClient(timeout=20) as client:
         r = await client.get(f"{FC_BASE_URL}/leagues/", headers=headers)
         return r.json()
+
+@app.post("/admin/sync-recent-days")
+async def admin_sync_recent_days(background_tasks: BackgroundTasks, days: int = 3):
+    """Force le sync backward (utile pour rattrapage manuel)."""
+    background_tasks.add_task(sync_recent_days, days)
+    return {"status": "started", "days_back": days}
 
 @app.get("/debug/uecl-vs-bzzoiro")
 async def debug_uecl_vs_bzzoiro():
