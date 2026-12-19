@@ -948,6 +948,34 @@ async def fetch_footballcharts_fixtures(league_key: str, date_from: str, date_to
         print(f"Exception Football-Charts {league_key}: {e}")
         return []
 
+async def fetch_fc_results_for_range(league_key: str, date_from: str, date_to: str):
+    """Fetch FC results (finished matches) for a date range from /results/ endpoint."""
+    season = date.today().year
+    if date.today().month < 7:
+        season -= 1
+    
+    url = f"{FC_BASE_URL}/leagues/{league_key}/results/"
+    headers = {"Authorization": f"Bearer {FC_API_KEY}"} if FC_API_KEY else {}
+    
+    try:
+        async with httpx.AsyncClient(timeout=20) as client:
+            r = await client.get(url, headers=headers, params={"season": season})
+            if r.status_code != 200:
+                return []
+            data = r.json()
+            matches = data if isinstance(data, list) else (data.get("matches") or [])
+            
+            # Filtre par date range
+            filtered = []
+            for m in matches:
+                kickoff = m.get("match_date") or m.get("date") or m.get("kickoff_utc")
+                if kickoff and date_from <= kickoff[:10] <= date_to:
+                    filtered.append(m)
+            return filtered
+    except Exception as e:
+        print(f"FC results fetch {league_key}: {e}")
+        return []
+
 def convert_footballcharts_to_internal(fixtures: list, league_code: str, league_name: str) -> list:
     import hashlib
     converted = []
@@ -1108,8 +1136,8 @@ def convert_goal_api_to_internal(fixtures: list, league_code: str, league_name: 
                 "status": status,
                 "score": {
                     "fullTime": {
-                        "home": f.get("homeScore"),
-                        "away": f.get("awayScore"),
+                        "home": f.get("homeTeamScore") or f.get("homeScore"),    # ✅ fix
+                        "away": f.get("awayTeamScore") or f.get("awayScore"),    # ✅ fix
                     }
                 },
                 "league": {"name": league_name, "country": "International"},
@@ -1290,7 +1318,28 @@ def convert_zafronix_to_internal(events: list, league_code: str, league_name: st
             else:
                 home_goals = None
                 away_goals = None
-
+            
+            # ✅ FIX : fallback sur les champs top-level (homeScore/awayScore)
+            if home_goals is None:
+                home_goals = ev.get("homeScore")
+            if away_goals is None:
+                away_goals = ev.get("awayScore")
+            
+            # ✅ FIX : si le score est présent mais status pas FINISHED, forcer
+            status_raw_check = (ev.get("status") or "").upper()
+            if isinstance(status_raw_check, dict):
+                status_raw_check = (status_raw_check.get("short") or "").upper()
+            
+            if home_goals is not None and away_goals is not None and status_raw_check not in ["FINISHED", "FT", "AET", "PEN"]:
+                # Score présent → le match est fini
+                status = "FINISHED"
+            else:
+                if status_raw_check in ["FINISHED", "FT", "AET", "PEN"]:
+                    status = "FINISHED"
+                elif status_raw_check in ["LIVE", "IN_PLAY", "1H", "2H", "HT"]:
+                    status = "IN_PLAY"
+                else:
+                    status = "SCHEDULED"
             kickoff = ev.get("utcDate") or ev.get("date") or ev.get("dateEvent")
             time_str = (
                 ev.get("time")
@@ -1752,40 +1801,64 @@ async def sync_recent_days(days_back: int = 3):
             print(f"  FD sync {code}: {e}")
         await asyncio.sleep(7)  # quota FD
     
-    # ─── 2. FOOTBALL-CHARTS ───
+    # ─── 2. FOOTBALL-CHARTS (results endpoint pour les matchs finis) ───
     for code, league_key in FC_LEAGUES.items():
         try:
-            # Force refresh cache : on bypass le cache en appelant l'API directement
-            fixtures = await fetch_footballcharts_fixtures(league_key, date_from, date_to)
-            converted = convert_footballcharts_to_internal(fixtures, code, code)
-            total_fetched += len(converted)
+            # ✅ Utilise /results/ (finished) au lieu de /fixtures/
+            results = await fetch_fc_results_for_range(league_key, date_from, date_to)
             
-            for m in converted:
-                status_raw = m.get("status", "SCHEDULED")
-                home_goals = m.get("score", {}).get("fullTime", {}).get("home")
-                away_goals = m.get("score", {}).get("fullTime", {}).get("away")
-                
-                # FC met status FINISHED si le score est renseigné
-                if home_goals is not None and away_goals is not None:
-                    status_raw = "FINISHED"
-                
-                conn = db(); c = conn.cursor()
-                c.execute("""
-                    UPDATE matches 
-                    SET status = %s,
-                        home_goals = COALESCE(%s, home_goals),
-                        away_goals = COALESCE(%s, away_goals),
-                        updated_at = %s
-                    WHERE id = %s
-                """, (status_raw, home_goals, away_goals,
-                      datetime.now().isoformat(), m["id"]))
-                if c.rowcount > 0:
-                    updated += 1
-                conn.commit(); c.close(); conn.close()
+            for m in results:
+                try:
+                    home = m.get("home_team") or m.get("homeTeam") or "?"
+                    away = m.get("away_team") or m.get("awayTeam") or "?"
+                    if isinstance(home, dict): home = home.get("name", "?")
+                    if isinstance(away, dict): away = away.get("name", "?")
+                    
+                    kickoff = m.get("match_date") or m.get("date") or m.get("kickoff_utc")
+                    if not kickoff:
+                        continue
+                    if isinstance(kickoff, str) and "T" not in kickoff:
+                        kickoff = kickoff + "T00:00:00"
+                    
+                    # Extraction des scores
+                    ft = m.get("ft_result") or m.get("score", {})
+                    hg = ag = None
+                    if isinstance(ft, dict):
+                        hg = ft.get("home") or ft.get("home_goals")
+                        ag = ft.get("away") or ft.get("away_goals")
+                    else:
+                        score_str = str(ft).replace("-", ":").strip()
+                        parts = score_str.split(":")
+                        if len(parts) >= 2 and parts[0].strip().isdigit() and parts[1].strip().isdigit():
+                            hg = int(parts[0].strip())
+                            ag = int(parts[1].strip())
+                    
+                    if hg is None or ag is None:
+                        continue
+                    
+                    # Recompute match_id (même logique que convert_footballcharts_to_internal)
+                    slug = m.get("slug") or m.get("id") or f"{code}-{home}-{away}-{kickoff[:10]}"
+                    hash_obj = hashlib.md5(str(slug).encode())
+                    numeric_hash = int(hash_obj.hexdigest(), 16) % (10**10)
+                    match_id = 2_000_000_000 + numeric_hash
+                    
+                    conn = db(); c = conn.cursor()
+                    c.execute("""
+                        UPDATE matches SET
+                            status = 'FINISHED',
+                            home_goals = COALESCE(%s, home_goals),
+                            away_goals = COALESCE(%s, away_goals),
+                            updated_at = %s
+                        WHERE id = %s
+                    """, (hg, ag, datetime.now().isoformat(), match_id))
+                    if c.rowcount > 0:
+                        updated += 1
+                    conn.commit(); c.close(); conn.close()
+                except Exception as e:
+                    print(f"  FC sync parse {code}: {e}")
         except Exception as e:
             print(f"  FC sync {code}: {e}")
         await asyncio.sleep(1)
-    
     # ─── 3. GOAL API ───
     for code, league_id in GOAL_API_LEAGUES.items():
         try:
