@@ -2804,11 +2804,12 @@ def _build_all_tickets(all_picks, all_picks_raw=None):
         min_proba=0.60,
         max_per_market=2, max_per_group=3, max_per_league=3,
         min_cote=3.0, max_cote=5.5,
-        max_fallbacks=1,
+        max_fallbacks=0,
     ) or []
     ml_ids = {p["match_id"] for p in medium_long}
 
     # === RISKY (pool = all_picks_raw, toutes ligues, 2 fallbacks max) ===
+    # 2026-12-20 : durci après backtest 14j (0/9 à cote 8.0 → EV nul)
     risky_pool = [
         p for p in all_picks_raw
         if p["match_id"] not in safe_ids
@@ -2820,16 +2821,15 @@ def _build_all_tickets(all_picks, all_picks_raw=None):
         effective_min_n = min(3, risky_distinct)
         risky = _build_ticket_optimized(
             risky_pool,
-            target_cote=8.0,
-            min_n=effective_min_n, max_n=6,
-            min_proba=0.50,
+            target_cote=6.0,              # ✅ 8.0 → 6.0 : cible plus réaliste
+            min_n=effective_min_n, max_n=4,   # ✅ 6 → 4 : moins de picks = plus fiable
+            min_proba=0.55,               # ✅ 0.50 → 0.55 : élimine les picks faibles
             max_per_market=2, max_per_group=3, max_per_league=3,
-            min_cote=4.0, max_cote=10.0,
+            min_cote=3.5, max_cote=8.0,   # ✅ 4.0/10.0 → 3.5/8.0 : ajusté à la nouvelle cible
             max_fallbacks=2,
         ) or []
     else:
         risky = []
-
     return {
         "safe": safe,
         "medium_short": medium_short,
