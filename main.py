@@ -236,7 +236,7 @@ async def lifespan(app: FastAPI):
     scheduler.add_job(flag_scheduled_fallbacks_job, "cron", hour=6, minute=15)
     scheduler.add_job(daily_pipeline, "cron", hour=12, minute=0)
     scheduler.add_job(flag_scheduled_fallbacks_job, "cron", hour=12, minute=15)
-    scheduler.add_job(sync_recent_days, "cron", hour=4, minute=0, kwargs={"days_back": 3})
+    scheduler.add_job(sync_recent_days, "cron", hour=4, minute=0, kwargs={"days_back": 30})
     scheduler.start()
     asyncio.create_task(daily_pipeline())
     yield
@@ -947,43 +947,13 @@ async def fetch_footballcharts_fixtures(league_key: str, date_from: str, date_to
     except Exception as e:
         print(f"Exception Football-Charts {league_key}: {e}")
         return []
-
-async def fetch_fc_results_for_range(league_key: str, date_from: str, date_to: str):
-    """Fetch FC results via /results/ — season YYYY-YYYY obligatoire."""
-    today = date.today()
-    year = today.year
-    if today.month < 7:
-        year -= 1
-    
-    url = f"{FC_BASE_URL}/leagues/{league_key}/results/"
-    headers = {"Authorization": f"Bearer {FC_API_KEY}"} if FC_API_KEY else {}
-    
-    # ✅ Format obligatoire : "YYYY-YYYY" (int et "YYYY" donnent HTTP 400)
-    season = f"{year}-{year+1}"
-    
-    try:
-        async with httpx.AsyncClient(timeout=20) as client:
-            r = await client.get(url, headers=headers, params={"season": season})
-            if r.status_code != 200:
-                print(f"FC results {league_key} season={season}: HTTP {r.status_code}")
-                return []
-            data = r.json()
-            matches = data if isinstance(data, list) else (data.get("matches") or [])
-            return [
-                m for m in matches
-                if (m.get("date") or m.get("kickoff_utc") or "")[:10] >= date_from
-                and (m.get("date") or m.get("kickoff_utc") or "")[:10] <= date_to
-            ]
-    except Exception as e:
-        print(f"FC results {league_key}: {e}")
-        return []
         
 async def fetch_fc_results_for_range(league_key: str, date_from: str, date_to: str):
     """Fetch FC results (finished matches) for a date range from /results/ endpoint."""
-    season = date.today().year
+    year = date.today().year
     if date.today().month < 7:
-        season -= 1
-    
+        year -= 1
+    season = f"{year}-{year+1}"   # ✅ format obligatoire "YYYY-YYYY"
     url = f"{FC_BASE_URL}/leagues/{league_key}/results/"
     headers = {"Authorization": f"Bearer {FC_API_KEY}"} if FC_API_KEY else {}
     
