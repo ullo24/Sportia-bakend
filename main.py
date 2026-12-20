@@ -949,30 +949,48 @@ async def fetch_footballcharts_fixtures(league_key: str, date_from: str, date_to
         return []
 
 async def fetch_fc_results_for_range(league_key: str, date_from: str, date_to: str):
-    """Fetch FC results (finished) via /results/ endpoint."""
-    season = date.today().year
-    if date.today().month < 7:
-        season -= 1
+    """Fetch FC results — essaie plusieurs formats de season (int, 'YYYY', 'YYYY-YYYY')."""
+    today = date.today()
+    year = today.year
+    if today.month < 7:
+        year -= 1
+    
+    # Essaie plusieurs formats de saison (certains acceptent int, d'autres '2026-2027')
+    seasons_to_try = [
+        str(year),                    # "2025"
+        f"{year}-{year+1}",           # "2025-2026"
+        year,                         # 2025 (int)
+    ]
     
     url = f"{FC_BASE_URL}/leagues/{league_key}/results/"
     headers = {"Authorization": f"Bearer {FC_API_KEY}"} if FC_API_KEY else {}
     
-    try:
-        async with httpx.AsyncClient(timeout=20) as client:
-            r = await client.get(url, headers=headers, params={"season": season})
-            if r.status_code != 200:
-                return []
-            data = r.json()
-            matches = data if isinstance(data, list) else (data.get("matches") or [])
-            return [
-                m for m in matches
-                if (m.get("match_date") or m.get("date") or m.get("kickoff_utc") or "")[:10] >= date_from
-                and (m.get("match_date") or m.get("date") or m.get("kickoff_utc") or "")[:10] <= date_to
-            ]
-    except Exception as e:
-        print(f"FC results {league_key}: {e}")
-        return []
-
+    for season in seasons_to_try:
+        try:
+            async with httpx.AsyncClient(timeout=20) as client:
+                r = await client.get(url, headers=headers, params={"season": season})
+                if r.status_code != 200:
+                    continue
+                data = r.json()
+                matches = data if isinstance(data, list) else (data.get("matches") or [])
+                if not matches:
+                    continue  # essaie le format suivant
+                
+                # Filtre par date range
+                filtered = []
+                for m in matches:
+                    kickoff = m.get("match_date") or m.get("date") or m.get("kickoff_utc") or ""
+                    if date_from <= kickoff[:10] <= date_to:
+                        filtered.append(m)
+                
+                if filtered:
+                    print(f"  FC {league_key}: season='{season}' → {len(filtered)} results")
+                    return filtered
+        except Exception as e:
+            print(f"  FC results {league_key} season={season}: {e}")
+    
+    return []
+    
 async def fetch_fc_results_for_range(league_key: str, date_from: str, date_to: str):
     """Fetch FC results (finished matches) for a date range from /results/ endpoint."""
     season = date.today().year
@@ -1879,6 +1897,15 @@ async def sync_recent_days(days_back: int = 3):
             print(f"FC sync {code}: {e}")
         await asyncio.sleep(1)
     # ─── 3. GOAL API ───
+    # ✅ FIX Goal API : vide le cache pour forcer le re-fetch
+    try:
+        conn = db(); c = conn.cursor()
+        c.execute("DELETE FROM api_cache WHERE cache_key LIKE 'goal:fixtures:%'")
+        deleted = c.rowcount
+        conn.commit(); c.close(); conn.close()
+        print(f"  Goal cache vidé : {deleted} entrées")
+    except Exception as e:
+        print(f"  ⚠️ Goal cache clear: {e}")
     for code, league_id in GOAL_API_LEAGUES.items():
         try:
             fixtures = await fetch_goal_api_fixtures(league_id, date_from, date_to)
@@ -5485,3 +5512,31 @@ async def debug_uecl_vs_bzzoiro():
         })
     
     return out
+
+@app.get("/debug/fc-results-test")
+async def debug_fc_results_test(league_key: str = "saudi1"):
+    """Teste /results/ endpoint avec différents formats de season."""
+    today = date.today()
+    year = today.year
+    if today.month < 7:
+        year -= 1
+    
+    url = f"{FC_BASE_URL}/leagues/{league_key}/results/"
+    headers = {"Authorization": f"Bearer {FC_API_KEY}"} if FC_API_KEY else {}
+    
+    results = {}
+    for label, season in [("int", year), ("str_year", str(year)), ("str_range", f"{year}-{year+1}")]:
+        try:
+            async with httpx.AsyncClient(timeout=15) as client:
+                r = await client.get(url, headers=headers, params={"season": season})
+                data = r.json() if r.status_code == 200 else {}
+                matches = data if isinstance(data, list) else (data.get("matches") or [])
+                results[label] = {
+                    "status": r.status_code,
+                    "season_sent": season,
+                    "count": len(matches),
+                    "sample": matches[:2] if matches else []
+                }
+        except Exception as e:
+            results[label] = {"error": str(e)}
+    return results
