@@ -2764,6 +2764,63 @@ def _summarize_ticket(picks):
         "has_fallback": fallback_count > 0,
         "picks": picks,
     }
+
+def _build_ml_with_cascade(ml_pool):
+    """
+    ML en cascade : essaie 3 niveaux de plus en plus permissifs.
+    - Niveau 1 : 0.60/0 fallback (durci, préféré)
+    - Niveau 2 : 0.55/1 fallback (standard)
+    - Niveau 3 : 0.50/1 fallback (light, dernier recours)
+    """
+    levels = [
+        # (target, min_cote, max_cote, min_proba, min_n, max_n, max_fb)
+        (4.25, 3.0, 5.5, 0.60, 3, 5, 0),   # premium (durci actuel)
+        (4.00, 3.0, 6.0, 0.55, 2, 4, 1),   # standard (fallback 1)
+        (3.50, 2.5, 6.5, 0.50, 2, 4, 1),   # light
+    ]
+    for target, min_c, max_c, min_p, min_n, max_n, max_fb in levels:
+        picks = _build_ticket_optimized(
+            ml_pool,
+            target_cote=target, min_n=min_n, max_n=max_n,
+            min_proba=min_p,
+            max_per_market=2, max_per_group=3, max_per_league=3,
+            min_cote=min_c, max_cote=max_c,
+            max_fallbacks=max_fb,
+        )
+        if picks and len(picks) >= min_n:
+            return picks
+    return []
+
+def _build_risky_with_cascade(risky_pool):
+    """
+    Risky en cascade : durci au niveau 1, plus permissif si nécessaire.
+    - Niveau 1 : target 6.0 / min 0.55 (durci)
+    - Niveau 2 : target 5.0 / min 0.50 (standard)
+    - Niveau 3 : target 4.0 / min 0.45 (light)
+    """
+    risky_distinct = len(set(p["match_id"] for p in risky_pool))
+    if risky_distinct < 3:
+        return []
+    effective_min_n = min(3, risky_distinct)
+
+    levels = [
+        # (target, min_cote, max_cote, min_proba, min_n, max_n, max_fb)
+        (6.0, 3.5, 8.0, 0.55, effective_min_n, 4, 2),   # premium (durci)
+        (5.0, 3.0, 9.0, 0.50, effective_min_n, 5, 2),   # standard
+        (4.0, 2.5, 10.0, 0.45, effective_min_n, 6, 2),  # light
+    ]
+    for target, min_c, max_c, min_p, min_n, max_n, max_fb in levels:
+        picks = _build_ticket_optimized(
+            risky_pool,
+            target_cote=target, min_n=min_n, max_n=max_n,
+            min_proba=min_p,
+            max_per_market=2, max_per_group=3, max_per_league=3,
+            min_cote=min_c, max_cote=max_c,
+            max_fallbacks=max_fb,
+        )
+        if picks and len(picks) >= min_n:
+            return picks
+    return []
     
 def _build_all_tickets(all_picks, all_picks_raw=None):
     """
@@ -2793,43 +2850,24 @@ def _build_all_tickets(all_picks, all_picks_raw=None):
     ) or []
     ms_ids = {p["match_id"] for p in medium_short}
 
-    # === MEDIUM LONG (1 fallback max) ===
+    # === MEDIUM LONG (cascade 3 niveaux) ===
     ml_pool = [
         p for p in all_picks
         if p["match_id"] not in safe_ids and p["match_id"] not in ms_ids
     ]
-    medium_long = _build_ticket_optimized(
-        ml_pool,
-        target_cote=4.25, min_n=3, max_n=5,
-        min_proba=0.60,
-        max_per_market=2, max_per_group=3, max_per_league=3,
-        min_cote=3.0, max_cote=5.5,
-        max_fallbacks=0,
-    ) or []
+    medium_long = _build_ml_with_cascade(ml_pool)
     ml_ids = {p["match_id"] for p in medium_long}
-
+    
     # === RISKY (pool = all_picks_raw, toutes ligues, 2 fallbacks max) ===
     # 2026-12-20 : durci après backtest 14j (0/9 à cote 8.0 → EV nul)
+    # === RISKY (cascade 3 niveaux) ===
     risky_pool = [
         p for p in all_picks_raw
         if p["match_id"] not in safe_ids
         and p["match_id"] not in ms_ids
         and p["match_id"] not in ml_ids
     ]
-    risky_distinct = len(set(p["match_id"] for p in risky_pool))
-    if risky_distinct >= 3:
-        effective_min_n = min(3, risky_distinct)
-        risky = _build_ticket_optimized(
-            risky_pool,
-            target_cote=6.0,              # ✅ 8.0 → 6.0 : cible plus réaliste
-            min_n=effective_min_n, max_n=4,   # ✅ 6 → 4 : moins de picks = plus fiable
-            min_proba=0.55,               # ✅ 0.50 → 0.55 : élimine les picks faibles
-            max_per_market=2, max_per_group=3, max_per_league=3,
-            min_cote=3.5, max_cote=8.0,   # ✅ 4.0/10.0 → 3.5/8.0 : ajusté à la nouvelle cible
-            max_fallbacks=2,
-        ) or []
-    else:
-        risky = []
+    risky = _build_risky_with_cascade(risky_pool)
     return {
         "safe": safe,
         "medium_short": medium_short,
