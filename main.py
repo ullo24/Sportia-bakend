@@ -2338,9 +2338,55 @@ def _h2h_bonus(h2h: dict, is_home, market: str) -> float:
         if market in ("2", "DNB E", "WIN_MT_E"):
             return 0.03 if b_rate >= 0.6 else (-0.04 if a_rate >= 0.6 else 0)
     return 0
-    
+
 def _all_picks_for_match(m):
-    """Un pick par marché, filtres assouplis pour ne rater aucun match."""
+    """Un pick par marché, filtres assouplis + garde-fou anti-faux-safes."""
+
+    # ✅ 1. Fonction de cohérence contexte — définie AVANT utilisation
+    def _is_pick_consistent_with_context(label, m):
+        """Vérifie que le pick n'est pas en contradiction avec le contexte."""
+        total_xg = m.get("total_xg") or 0
+        home_xg = m.get("home_xg") or 0
+        away_xg = m.get("away_xg") or 0
+
+        # Over 2.5 sur match ultra-défensif
+        if label == "+2.5" and total_xg < 2.3:
+            return False
+
+        # Under 3.5 sur match ultra-offensif
+        if label == "-3.5" and total_xg > 3.5:
+            return False
+
+        # BTTS sur match où une équipe ne marque pas
+        if label == "BTTS":
+            if home_xg < 0.8 or away_xg < 0.8:
+                return False
+
+        # 1MT sur match trop défensif en 1ère MT
+        if label == "1MT":
+            first_half_xg = (home_xg * 0.45) + (away_xg * 0.45)
+            if first_half_xg < 1.2:
+                return False
+
+        # 1X sur match où l'équipe domicile est trop faible
+        if label == "1X" and (m.get("home_win") or 0) < 0.35:
+            return False
+
+        # X2 sur match où l'équipe extérieur est trop faible
+        if label == "X2" and (m.get("away_win") or 0) < 0.35:
+            return False
+
+        # WIN_MT : seulement si le match est modérément offensif
+        if label in ("WIN_MT_D", "WIN_MT_E"):
+            # L'équipe doit avoir un xG décent (>= 1.0) pour gagner une MT
+            if label == "WIN_MT_D" and (m.get("home_xg") or 0) < 1.0:
+                return False
+            if label == "WIN_MT_E" and (m.get("away_xg") or 0) < 1.0:
+                return False
+
+        return True
+
+    # ✅ 2. Liste des marchés de base
     markets = [
         ("1", m.get("home_win"), m["home"]),
         ("X", m.get("draw"), "Match nul"),
@@ -2367,10 +2413,9 @@ def _all_picks_for_match(m):
         ("H+1 E", m.get("handicap_away_plus1"), "Handicap +1 Exterieur"),
         ("Dom. marque", m.get("home_scores"), "Domicile marque"),
         ("Ext. marque", m.get("away_scores"), "Exterieur marque"),
-        
     ]
-    
-    # 👇 AJOUT : une équipe gagne au moins une MT
+
+    # ✅ 3. Ajout des marchés WIN_MT
     home_xg_val = m.get("home_xg") or 0
     away_xg_val = m.get("away_xg") or 0
     if home_xg_val > 0 and away_xg_val > 0:
@@ -2378,60 +2423,53 @@ def _all_picks_for_match(m):
         markets.append(("WIN_MT_D", p_home_mt, f"{m['home']} gagne au moins une MT"))
         markets.append(("WIN_MT_E", p_away_mt, f"{m['away']} gagne au moins une MT"))
 
-               
     form_home = _get_team_form(m["home"], m["kickoff"])
     form_away = _get_team_form(m["away"], m["kickoff"])
     h2h = _get_h2h(m["home"], m["away"], m["kickoff"], limit=5)
 
-    
+    # ✅ 4. _form_bonus défini AVANT la boucle principale
     def _form_bonus(form_str, is_home_pick, market):
         if not form_str:
             return 0
         wins = form_str.upper().count('W')
         losses = form_str.upper().count('L')
-        
-        # Marchés home
+
         if is_home_pick is True:
             if market in ("1", "DNB D", "WIN_MT_D", "Dom. marque"):
                 return 0.03 if wins >= 3 else (-0.05 if losses >= 3 else 0)
             if market in ("H-1 D", "H+1 D"):
                 return 0.02 if wins >= 3 else (-0.03 if losses >= 3 else 0)
-        
-        # Marchés away
+
         if is_home_pick is False:
             if market in ("2", "DNB E", "WIN_MT_E", "Ext. marque"):
                 return 0.03 if wins >= 3 else (-0.05 if losses >= 3 else 0)
             if market in ("H-1 E", "H+1 E"):
                 return 0.02 if wins >= 3 else (-0.03 if losses >= 3 else 0)
-        
-        # Marchés neutres (BTTS, over/under, 1X, etc.) : bonus modéré si en forme
+
         if market in ("BTTS", "+1.5", "+2.5", "1MT"):
             return 0.015 if wins >= 3 else 0
-        
         return 0
 
     picks = []
     HOME_LABELS = {"1", "DNB D", "WIN_MT_D", "Dom. marque", "H-1 D", "H+1 D"}
     AWAY_LABELS = {"2", "DNB E", "WIN_MT_E", "Ext. marque", "H-1 E", "H+1 E"}
 
-    # Profil du match : offensif ou défensif
     total_xg_val = m.get("total_xg") or 0
     home_scores_val = m.get("home_scores") or 0
     away_scores_val = m.get("away_scores") or 0
     btts_val = m.get("btts_yes") or 0
-    
-    # Offensif si les 2 attaques sont fortes ET le match a un gros total xG
+
     is_offensive = (
-        total_xg_val >= 3.0 
+        total_xg_val >= 3.0
         or (home_scores_val >= 0.75 and away_scores_val >= 0.75 and btts_val >= 0.55)
     )
-    # Défensif si peu de buts attendus ET les 2 équipes défensives
     is_defensive = (
-        total_xg_val <= 2.3 
-        and home_scores_val <= 0.70 
+        total_xg_val <= 2.3
+        and home_scores_val <= 0.70
         and away_scores_val <= 0.70
     )
 
+    # ✅ 5. UNE SEULE boucle qui fait tout
     for label, prob, desc in markets:
         if prob is None:
             continue
@@ -2441,7 +2479,11 @@ def _all_picks_for_match(m):
         if cote < 1.01 or cote > 5.00:
             continue
 
-        # 1. Classifier le pick (home / away / neutre)
+        # ✅ Filtre de cohérence contexte — maintenant au bon endroit
+        if not _is_pick_consistent_with_context(label, m):
+            continue
+
+        # Classification home/away/neutre
         if label in HOME_LABELS:
             is_home, form_str = True, form_home
         elif label in AWAY_LABELS:
@@ -2449,40 +2491,33 @@ def _all_picks_for_match(m):
         else:
             is_home, form_str = None, (form_home + form_away)
 
-        # 2. Calculer tous les bonus (ordre correct)
+        # Bonus/malus
         form_bonus = _form_bonus(form_str, is_home, label)
         h2h_b = _h2h_bonus(h2h, is_home, label)
-        # --- Bonus/malus selon le profil du match ---
+
         profile_bonus = 0
-        
         if is_offensive:
-            # Favoriser les marchés offensifs
             if label in ("BTTS", "BTTS+2.5"):
                 profile_bonus = +0.06
             elif label in ("+2.5", "+3.5"):
                 profile_bonus = +0.04
-            # Pénaliser les "faux safes" Under
             elif label in ("-2.5", "-3.5", "-4.5"):
                 profile_bonus = -0.10
-        
         elif is_defensive:
             if label == "-3.5":
-                profile_bonus = +0.02      # ← AJOUT
+                profile_bonus = +0.02
             elif label == "-2.5":
                 profile_bonus = +0.04
             elif label in ("+2.5", "+3.5"):
                 profile_bonus = -0.05
             elif label in ("BTTS", "BTTS+2.5"):
                 profile_bonus = -0.04
-                
+
         btts_boost = 0
         if label == "BTTS":
-            home_scores_val = m.get("home_scores") or 0
-            away_scores_val = m.get("away_scores") or 0
             if home_scores_val >= 0.80 and away_scores_val >= 0.80:
                 btts_boost = 0.05
 
-        # 3. UNE SEULE assignation, avec tous les bonus
         prob_for_tri = min(0.99, prob + form_bonus + h2h_b + btts_boost + profile_bonus)
 
         picks.append({
@@ -2617,7 +2652,8 @@ def _build_safe_ticket(all_picks, min_cote=1.50, max_cote=1.60,
         min_proba_levels = [0.72, 0.68, 0.65, 0.62]
 
     def _eff(p):
-        proba = p.get("proba_tri", p.get("proba", 0))   # ✅
+        # ✅ FIX : utilise proba (vraie), pas proba_tri
+        proba = p.get("proba", 0)
         if p.get("is_fallback", 0) == 1:
             proba *= 0.80
         return proba
