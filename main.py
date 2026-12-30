@@ -1605,20 +1605,6 @@ async def fetch_zafronix_nations_league(season: int, date_from: str, date_to: st
     print(f"Zafronix Nations League : {len(events)} matchs recus, {len(filtered)} dans la fenetre")
     return filtered
 
-async def sync_bookmaker_odds(match_ids: list[int]):
-    """Récupère les cotes pré-match pour une liste de matchs API-Football."""
-    # 1. Récupère les IDs de bookmakers (cache 24h)
-    bookmakers = await _get_bookmaker_ids()  # dict {'1xbet': 3, 'bet365': 8, ...}
-    
-    # 2. Pour chaque match, appelle /odds avec filtre bookmaker
-    for match_id in match_ids:
-        for bm_name, bm_id in bookmakers.items():
-            r = await client.get(
-                f"{API_FOOTBALL_BASE}/odds",
-                headers={"x-apisports-key": API_KEY},
-                params={"fixture": match_id, "bookmaker": bm_id}
-            )
-            # Parse la réponse et stocke dans bookmaker_odds
                 
 def convert_zafronix_to_internal(events: list, league_code: str, league_name: str) -> list:
     converted = []
