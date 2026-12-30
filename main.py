@@ -63,6 +63,10 @@ GOAL_API_LEAGUES = {
     "AFCON_Q": "cmr77dvhg001srx060axumqos",    # Qualifications CAN
 }
 
+# ===== THE ODDS API CONFIG =====
+ODDS_API_BASE = "https://api.the-odds-api.com/v4"
+ODDS_API_KEY = os.getenv("ODDS_API_KEY")
+
 # The Odds API — sport_key par ligue (noms exacts de ta DB)
 ODDS_SPORT_KEYS = {
     # === Priority leagues (8/8 couvertes) ===
