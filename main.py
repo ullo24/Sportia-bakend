@@ -1401,7 +1401,17 @@ async def sync_bookmaker_odds(days_ahead: int = 3):
                 event_id = ev.get("id")
                 if not event_id:
                     continue
-
+                
+                # ✅ FIX : skip si déjà fetched < 12h
+                conn = db(); c = conn.cursor()
+                c.execute("""
+                    SELECT MAX(fetched_at) as last FROM bookmaker_odds 
+                    WHERE match_id = %s AND fetched_at > NOW() - INTERVAL '12 hours'
+                """, (m["id"],))
+                row = c.fetchone()
+                c.close(); conn.close()
+                if row and row["last"]:
+                    continue  # déjà fresh, skip (0 crédit)
                 try:
                     r = await client.get(
                         f"{ODDS_API_BASE}/sports/{sport_key}/events/{event_id}/odds",
@@ -2089,11 +2099,6 @@ async def daily_pipeline():
             await sync_recent_days(days_back=3)
         except Exception as e:
             print(f"⚠️ sync_recent_days: {e}")
-        # ✅ Sync bookmaker odds (Odds-api)
-        try:
-            await sync_bookmaker_odds(days_ahead=3)
-        except Exception as e:
-            print(f"⚠️ sync_bookmaker_odds: {e}")
     finally:
         _PIPELINE_RUNNING = False
         print("=== Pipeline termine ===")
@@ -2831,6 +2836,14 @@ def _all_picks_for_match(m):
             continue
         if cote < 1.01 or cote > 5.00:
             continue
+
+        # ✅ FIX : value_pct seulement si vraie cote bookmaker
+        # (sinon ça n'a pas de sens : la cote fallback contient déjà la marge)
+        if cote_bookmaker and cote_bookmaker > 0:
+            proba_implicite_bm = 1.0 / cote_bookmaker
+            value_pct = round((prob - proba_implicite_bm) * 100, 1)
+        else:
+            value_pct = None
 
         # ✅ Filtre de cohérence contexte — maintenant au bon endroit
         if not _is_pick_consistent_with_context(label, m):
