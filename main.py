@@ -28,6 +28,10 @@ ODDS_API_KEY = os.getenv("ODDS_API_KEY")
 if not ODDS_API_KEY:
     print("⚠️ ATTENTION : ODDS_API_KEY n'est pas définie !")
 
+ODDS_API_KEY_BTTS = os.getenv("ODDS_API_KEY_BTTS")
+if not ODDS_API_KEY_BTTS:
+    print("⚠️ ATTENTION : ODDS_API_KEY_BTTS n'est pas définie !")
+
 # ===== FOOTBALL-CHARTS.COM CONFIG =====
 FC_API_KEY = os.getenv("FC_API_KEY")
 FC_BASE_URL = "https://footballcharts-backend.onrender.com/api/v1"
@@ -268,6 +272,8 @@ async def lifespan(app: FastAPI):
     scheduler.add_job(sync_recent_days, "cron", hour=4, minute=0, kwargs={"days_back": 30})
     # ✅ Sync bookmaker odds (1x/jour, après le daily_pipeline de 6h)
     scheduler.add_job(sync_bookmaker_odds, "cron", hour=7, minute=0, kwargs={"days_ahead": 3})
+    # ✅ Sync BTTS (2e compte, 8h — décalé pour ne pas concurrencer le 1er)
+    scheduler.add_job(sync_btts_odds, "cron", hour=8, minute=0, kwargs={"days_ahead": 3})
     scheduler.start()
     asyncio.create_task(daily_pipeline())
     yield
@@ -1297,20 +1303,25 @@ def _get_bookmaker_odd(match_id: int, market: str) -> float:
 
 def _get_all_bookmaker_odds_for_match(match_id: int) -> dict:
     """Récupère TOUTES les cotes d'un match en 1 requête.
-    Retourne {market: cote_bookmaker}. Remplace 25 appels par 1."""
+    Prend la MEILLEURE cote par marché (gestion doublons 1er/2e compte)."""
     try:
-        conn = db(); c = conn.cursor()
-        c.execute("""
-            SELECT market, cote_bookmaker FROM bookmaker_odds
-            WHERE match_id = %s
-            ORDER BY cote_bookmaker DESC
-        """, (match_id,))
-        rows = c.fetchall()
-        c.close(); conn.close()
-        return {r["market"]: float(r["cote_bookmaker"]) for r in rows if r["cote_bookmaker"]}
-    except Exception:
+        conn = db()
+        try:
+            c = conn.cursor()
+            c.execute("""
+                SELECT market, MAX(cote_bookmaker) as cote_bookmaker
+                FROM bookmaker_odds
+                WHERE match_id = %s
+                GROUP BY market
+            """, (match_id,))
+            rows = c.fetchall()
+            return {r["market"]: float(r["cote_bookmaker"]) for r in rows if r["cote_bookmaker"]}
+        finally:
+            conn.close()
+    except Exception as e:
+        print(f"⚠️ _get_all_bookmaker_odds_for_match({match_id}): {e}")
         return {}
-
+        
 def _derive_dc_odd(raw_odds: dict, dc_label: str):
     """Dérive une cote double chance (1X, 12, X2) depuis les cotes 1/X/2."""
     c1 = raw_odds.get("1")
@@ -1330,6 +1341,24 @@ def _derive_dc_odd(raw_odds: dict, dc_label: str):
         return None
     
     return round(1.0 / p, 2) if p > 0 else None
+
+def _derive_btts_composite(raw_odds: dict, label: str):
+    """Dérive BTTS+2.5 ou BTTS-3.5 depuis BTTS + totals.
+    Approximation multiplicative avec facteur de sécurité 0.9.
+    (BTTS et Over/Under sont corrélés → cote réelle < produit pur)."""
+    c_btts = raw_odds.get("BTTS")
+    if not c_btts: return None
+    
+    if label == "BTTS+2.5":
+        c_other = raw_odds.get("+2.5")
+    elif label == "BTTS-3.5":
+        c_other = raw_odds.get("-3.5")
+    else:
+        return None
+    
+    if not c_other: return None
+    
+    return round(c_btts * c_other * 0.9, 2)
 
 
 def proba_to_bookmaker_odd(proba: float, margin: float = 0.05) -> float:
@@ -1523,6 +1552,142 @@ async def sync_bookmaker_odds(days_ahead: int = 3, cooldown_hours: int = 48, for
             await asyncio.sleep(0.5)
 
     print(f"=== Sync odds terminé : {total_odds} cotes stockées, ~{credits_used} crédits ===")
+
+async def sync_btts_odds(days_ahead: int = 3, cooldown_hours: int = 48, force: bool = False):
+    """
+    Sync BTTS + totals via 2e compte Odds API (Config B).
+    Alimente le Risky BTTS avec BTTS, BTTS+2.5, BTTS-3.5.
+    """
+    if not ODDS_API_KEY_BTTS:
+        print("  ⚠️ Pas de clé ODDS_API_KEY_BTTS → skip")
+        return
+    
+    # Cooldown 48h
+    if not force:
+        last = _get_last_odds_sync()  # réutilise le cooldown global
+        if last:
+            age_h = (datetime.now() - last).total_seconds() / 3600
+            if age_h < cooldown_hours:
+                print(f"  ⏭️ Sync BTTS skippé — dernière sync il y a {age_h:.1f}h")
+                return
+    
+    today = date.today()
+    date_to = (today + timedelta(days=days_ahead)).isoformat()
+    
+    conn = db(); c = conn.cursor()
+    c.execute("""
+        SELECT id, home, away, league, SUBSTRING(kickoff, 1, 10) as day
+        FROM matches
+        WHERE status IN ('SCHEDULED', 'TIMED')
+          AND SUBSTRING(kickoff, 1, 10) BETWEEN %s AND %s
+    """, (today.isoformat(), date_to))
+    db_matches = c.fetchall()
+    c.close(); conn.close()
+    
+    if not db_matches:
+        print("  Aucun match à venir (BTTS)")
+        return
+    
+    PRIORITY_LEAGUES = {
+        "Premier League", "La Liga", "Serie A", "Bundesliga",
+        "Ligue 1", "Eredivisie", "Saudi Pro League",
+    }
+    tomorrow = (today + timedelta(days=1)).isoformat()
+    
+    matches_by_league = {}
+    for m in db_matches:
+        lg = m["league"]
+        if lg not in ODDS_SPORT_KEYS: continue
+        if lg not in PRIORITY_LEAGUES: continue
+        if m["day"] > tomorrow: continue
+        matches_by_league.setdefault(lg, []).append(m)
+    
+    if not matches_by_league:
+        return
+    
+    total = 0
+    credits = 0
+    async with httpx.AsyncClient(timeout=20) as client:
+        for league_name, league_matches in matches_by_league.items():
+            sport_key = ODDS_SPORT_KEYS[league_name]
+            
+            # /events (gratuit)
+            r = await client.get(
+                f"{ODDS_API_BASE}/sports/{sport_key}/events",
+                params={"apiKey": ODDS_API_KEY_BTTS}
+            )
+            if r.status_code != 200: continue
+            events = r.json()
+            events_by_day = {}
+            for ev in events:
+                events_by_day.setdefault((ev.get("commence_time") or "")[:10], []).append(ev)
+            
+            for m in league_matches:
+                db_home = _norm_team_name(m["home"])
+                db_away = _norm_team_name(m["away"])
+                ev = None
+                for cand in events_by_day.get(m["day"], []):
+                    if (_norm_team_name(cand.get("home_team","")) == db_home
+                        and _norm_team_name(cand.get("away_team","")) == db_away):
+                        ev = cand
+                        break
+                if not ev: continue
+                eid = ev.get("id")
+                
+                # /odds avec markets=btts,totals (Config B)
+                r2 = await client.get(
+                    f"{ODDS_API_BASE}/sports/{sport_key}/events/{eid}/odds",
+                    params={
+                        "apiKey": ODDS_API_KEY_BTTS,
+                        "regions": "eu",
+                        "markets": "btts,totals",
+                        "oddsFormat": "decimal",
+                    }
+                )
+                if r2.status_code != 200: continue
+                credits += 2  # btts + totals × 1 région
+                ev_odds = r2.json()
+                
+                for bm in ev_odds.get("bookmakers", []):
+                    bm_key = (bm.get("key") or "").lower()
+                    for mk in bm.get("markets", []):
+                        mk_key = mk.get("key")
+                        for out in mk.get("outcomes", []):
+                            internal = _map_btts_outcome(mk_key, out)
+                            if not internal: continue
+                            price = out.get("price")
+                            if price is None: continue
+                            conn = db(); c = conn.cursor()
+                            c.execute("""
+                                INSERT INTO bookmaker_odds
+                                (match_id, bookmaker, market, cote_bookmaker, fetched_at)
+                                VALUES (%s, %s, %s, %s, NOW())
+                                ON CONFLICT (match_id, bookmaker, market) DO UPDATE SET
+                                    cote_bookmaker = EXCLUDED.cote_bookmaker,
+                                    fetched_at = EXCLUDED.fetched_at
+                            """, (m["id"], bm_key, internal, float(price)))
+                            conn.commit(); c.close(); conn.close()
+                            total += 1
+                await asyncio.sleep(0.2)
+    
+    print(f"=== Sync BTTS terminé : {total} cotes, ~{credits} crédits ===")
+
+
+def _map_btts_outcome(market_key: str, outcome: dict):
+    """Mappe btts/totals outcomes vers nos clés internes."""
+    name = (outcome.get("name") or "").lower().strip()
+    point = outcome.get("point")
+    
+    if market_key == "btts":
+        if name == "yes": return "BTTS"
+        if name == "no": return "BTTS_NO"
+    
+    if market_key == "totals" and point is not None:
+        line = str(point).replace(".0", "")
+        if name == "over": return f"+{line}"
+        if name == "under": return f"-{line}"
+    
+    return None
     
 def _map_api_bet_to_market(bet_id: int, bet_name: str, value: str) -> str:
     """Mappe un bet API-Football vers notre clé de marché interne.
@@ -2888,14 +3053,29 @@ def _all_picks_for_match(m):
             continue
         ...
         # ✅ FIX : cote bookmaker depuis le dict (0 requête DB par marché)
+        # ✅ Cote bookmaker si dispo (matchs futurs + matchs couverts)
         cote_bookmaker = bookmaker_odds_for_match.get(label)
-        # ✅ Dérive 1X/12/X2 depuis les cotes 1/X/2 du h2h
         if cote_bookmaker is None and label in ("1X", "12", "X2"):
-            cote_bookmaker = _derive_dc_odd(bookmaker_odds_for_match, label)
+            cote_bookmaker = _derive_dc_odd(bookmaker_odds_for_match, label)        
+        # ✅ Dérive BTTS+2.5 / BTTS-3.5 depuis BTTS + totals (Config B)
+        if cote_bookmaker is None and label in ("BTTS+2.5", "BTTS-3.5"):
+            cote_bookmaker = _derive_btts_composite(bookmaker_odds_for_match, label)
+        
         if cote_bookmaker and 1.01 <= cote_bookmaker <= 10.0:
             cote = cote_bookmaker
         else:
-            cote = proba_to_bookmaker_odd(prob, margin=0.05)
+            # ✅ Distinction passé/futur pour préserver la calibration
+            match_date = (m.get("kickoff") or "")[:10]
+            today_str = date.today().isoformat()
+            if match_date >= today_str:
+                # Match futur → fallback marge 5% (cote réaliste)
+                cote = proba_to_bookmaker_odd(prob, margin=0.05)
+            else:
+                # Match passé (backtest) → cote brute 1/proba (calibration préservée)
+                cote = 1.0 / prob
+        
+        if cote < 1.01 or cote > 10.0:
+            continue
         
         if cote < 1.01 or cote > 10.0:
             continue
@@ -3055,12 +3235,10 @@ def _build_ticket_optimized(pool, target_cote, min_n, max_n,
 _SAFE_MARKETS = {
     # Marchés des buts (over + BTTS)
     "+1.5", "+2.5", "-3.5",
-    "BTTS", "BTTS+2.5",
+    "BTTS",
    # "Dom. marque", "Ext. marque",
     # But en 1ère mi-temps
     "1MT",
-    # Une équipe gagne au moins une MT
-    "WIN_MT_D", "WIN_MT_E",
     # Doubles chances
     "1X", "12", "X2",
 }
@@ -3290,6 +3468,33 @@ def _build_risky_with_cascade(risky_pool):
         if picks and len(picks) >= min_n:
             return picks
     return []
+
+def _build_risky_btts(risky_pool):
+    """Risky BTTS : cible 2-3, max 3 picks, marchés BTTS/BTTS+2.5/BTTS-3.5."""
+    if len(risky_pool) < 2:
+        return []
+    effective_min_n = min(2, len(risky_pool))
+    
+    levels = [
+        # (target, min_cote, max_cote, min_proba, min_n, max_n, max_fb)
+        (2.8, 2.4, 3.2, 0.60, effective_min_n, 3, 0),   # premium
+        (2.5, 2.0, 3.5, 0.55, effective_min_n, 3, 1),   # standard
+        (2.2, 1.8, 4.0, 0.50, effective_min_n, 3, 1),   # light
+    ]
+    for target, min_c, max_c, min_p, min_n, max_n, max_fb in levels:
+        picks = _build_ticket_optimized(
+            risky_pool,
+            target_cote=target, min_n=min_n, max_n=max_n,
+            min_proba=min_p,
+            max_per_market=3,   # 3 picks BTTS/BTTS+2.5/BTTS-3.5 max
+            max_per_group=3,    # tous dans groupe "btts"
+            max_per_league=2,   # force ≥ 2 ligues différentes
+            min_cote=min_c, max_cote=max_c,
+            max_fallbacks=max_fb,
+        )
+        if picks and len(picks) >= min_n:
+            return picks
+    return []
     
 def _build_all_tickets(all_picks, all_picks_raw=None):
     """
@@ -3327,16 +3532,19 @@ def _build_all_tickets(all_picks, all_picks_raw=None):
     medium_long = _build_ml_with_cascade(ml_pool)
     ml_ids = {p["match_id"] for p in medium_long}
     
-    # === RISKY (pool = all_picks_raw, toutes ligues, 2 fallbacks max) ===
-    # 2026-12-20 : durci après backtest 14j (0/9 à cote 8.0 → EV nul)
-    # === RISKY (cascade 3 niveaux) ===
+    # === RISKY BTTS (exclusion granulaire : seulement BTTS déjà utilisés) ===
+    BTTS_MARKETS = ("BTTS", "BTTS+2.5", "BTTS-3.5")
+    btts_used_ids = {
+        p["match_id"] for p in (safe + medium_short + medium_long)
+        if p["market"] in BTTS_MARKETS
+    }
     risky_pool = [
         p for p in all_picks_raw
-        if p["match_id"] not in safe_ids
-        and p["match_id"] not in ms_ids
-        and p["match_id"] not in ml_ids
+        if p["market"] in BTTS_MARKETS
+        and p["match_id"] not in btts_used_ids
     ]
-    risky = _build_risky_with_cascade(risky_pool)
+    risky = _build_risky_btts(risky_pool)
+    
     return {
         "safe": safe,
         "medium_short": medium_short,
@@ -5910,6 +6118,11 @@ async def admin_sync_recent_days(background_tasks: BackgroundTasks, days: int = 
 @app.post("/admin/sync-odds")
 async def admin_sync_odds(background_tasks: BackgroundTasks, days_ahead: int = 3, force: bool = True):
     background_tasks.add_task(sync_bookmaker_odds, days_ahead, 48, force)
+    return {"status": "started", "days_ahead": days_ahead, "force": force}
+
+@app.post("/admin/sync-btts-odds")
+async def admin_sync_btts_odds(background_tasks: BackgroundTasks, days_ahead: int = 3, force: bool = True):
+    background_tasks.add_task(sync_btts_odds, days_ahead, 48, force)
     return {"status": "started", "days_ahead": days_ahead, "force": force}
     
 @app.get("/debug/uecl-vs-bzzoiro")
