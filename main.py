@@ -1295,6 +1295,22 @@ def _get_bookmaker_odd(match_id: int, market: str) -> float:
     c.close(); conn.close()
     return float(row["cote_bookmaker"]) if row and row["cote_bookmaker"] else None
 
+def _get_all_bookmaker_odds_for_match(match_id: int) -> dict:
+    """Récupère TOUTES les cotes d'un match en 1 requête.
+    Retourne {market: cote_bookmaker}. Remplace 25 appels par 1."""
+    try:
+        conn = db(); c = conn.cursor()
+        c.execute("""
+            SELECT market, cote_bookmaker FROM bookmaker_odds
+            WHERE match_id = %s
+            ORDER BY cote_bookmaker DESC
+        """, (match_id,))
+        rows = c.fetchall()
+        c.close(); conn.close()
+        return {r["market"]: float(r["cote_bookmaker"]) for r in rows if r["cote_bookmaker"]}
+    except Exception:
+        return {}
+
 
 def proba_to_bookmaker_odd(proba: float, margin: float = 0.05) -> float:
     """Convertit une probabilité en cote bookmaker avec marge (fallback)."""
@@ -1303,7 +1319,7 @@ def proba_to_bookmaker_odd(proba: float, margin: float = 0.05) -> float:
     return round(1.0 / (proba * (1 + margin)), 2)
 
 
-async def sync_bookmaker_odds(days_ahead: int = 3):
+async def sync_bookmaker_odds(days_ahead: int = 3, cooldown_hours: int = 48, force: bool = False):
     """
     Récupère les cotes bookmaker via The Odds API.
     Stratégie : /events (gratuit) d'abord → /odds (payant) seulement si match en DB.
@@ -1331,13 +1347,37 @@ async def sync_bookmaker_odds(days_ahead: int = 3):
         print("  Aucun match à venir")
         return
 
-    # 2. Filtre : ne garde que les ligues couvertes
+        # ✅ Filtre priority + date J+1 (économie quota)
+    PRIORITY_ODDS_LEAGUES = {
+        # 5 grands championnats
+        "Premier League",
+        "La Liga",
+        "Serie A",
+        "Bundesliga",
+        "Ligue 1",
+        # Eredivisie (Pays-Bas)
+        "Eredivisie",
+        # Saudi Pro League
+        "Saudi Pro League",
+    }
+    tomorrow_str = (today + timedelta(days=1)).isoformat()
+    
     matches_by_league = {}
+    skipped = 0
     for m in db_matches:
         lg = m["league"]
         if lg not in ODDS_SPORT_KEYS:
-            continue  # ligue non couverte → skip (fallback marge plus tard)
+            continue
+        if lg not in PRIORITY_ODDS_LEAGUES:
+            skipped += 1
+            continue
+        if m["day"] > tomorrow_str:
+            skipped += 1
+            continue
         matches_by_league.setdefault(lg, []).append(m)
+    
+    if skipped > 0:
+        print(f"  ⏭️ {skipped} matchs skippés (non-priority ou date > J+1)")
 
     print(f"  {len(matches_by_league)} ligues couvertes / {len(db_matches)} matchs")
     if not matches_by_league:
@@ -2820,13 +2860,15 @@ def _all_picks_for_match(m):
     )
 
     # ✅ 5. UNE SEULE boucle qui fait tout
+    # ✅ FIX N+1 : précharge TOUTES les cotes du match en 1 requête
+    bookmaker_odds_for_match = _get_all_bookmaker_odds_for_match(m["id"])
+    
     for label, prob, desc in markets:
         if prob is None:
             continue
-        if prob < 0.10 or prob > 0.99:
-            continue
-        # ✅ FIX : cote bookmaker si dispo, sinon fallback avec marge 5%
-        cote_bookmaker = _get_bookmaker_odd(m["id"], label)
+        ...
+        # ✅ FIX : cote bookmaker depuis le dict (0 requête DB par marché)
+        cote_bookmaker = bookmaker_odds_for_match.get(label)
         if cote_bookmaker and 1.01 <= cote_bookmaker <= 10.0:
             cote = cote_bookmaker
         else:
@@ -5843,10 +5885,9 @@ async def admin_sync_recent_days(background_tasks: BackgroundTasks, days: int = 
     return {"status": "started", "days_back": days}
 
 @app.post("/admin/sync-odds")
-async def admin_sync_odds(background_tasks: BackgroundTasks, days_ahead: int = 3):
-    """Force le sync des cotes bookmaker (The Odds API)."""
-    background_tasks.add_task(sync_bookmaker_odds, days_ahead)
-    return {"status": "started", "days_ahead": days_ahead}
+async def admin_sync_odds(background_tasks: BackgroundTasks, days_ahead: int = 3, force: bool = True):
+    background_tasks.add_task(sync_bookmaker_odds, days_ahead, 48, force)
+    return {"status": "started", "days_ahead": days_ahead, "force": force}
     
 @app.get("/debug/uecl-vs-bzzoiro")
 async def debug_uecl_vs_bzzoiro():
