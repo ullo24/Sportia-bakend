@@ -1311,6 +1311,26 @@ def _get_all_bookmaker_odds_for_match(match_id: int) -> dict:
     except Exception:
         return {}
 
+def _derive_dc_odd(raw_odds: dict, dc_label: str):
+    """Dérive une cote double chance (1X, 12, X2) depuis les cotes 1/X/2."""
+    c1 = raw_odds.get("1")
+    cx = raw_odds.get("X")
+    c2 = raw_odds.get("2")
+    
+    if dc_label == "1X":
+        if not c1 or not cx: return None
+        p = 1.0/c1 + 1.0/cx
+    elif dc_label == "12":
+        if not c1 or not c2: return None
+        p = 1.0/c1 + 1.0/c2
+    elif dc_label == "X2":
+        if not cx or not c2: return None
+        p = 1.0/cx + 1.0/c2
+    else:
+        return None
+    
+    return round(1.0 / p, 2) if p > 0 else None
+
 
 def proba_to_bookmaker_odd(proba: float, margin: float = 0.05) -> float:
     """Convertit une probabilité en cote bookmaker avec marge (fallback)."""
@@ -2869,6 +2889,9 @@ def _all_picks_for_match(m):
         ...
         # ✅ FIX : cote bookmaker depuis le dict (0 requête DB par marché)
         cote_bookmaker = bookmaker_odds_for_match.get(label)
+        # ✅ Dérive 1X/12/X2 depuis les cotes 1/X/2 du h2h
+        if cote_bookmaker is None and label in ("1X", "12", "X2"):
+            cote_bookmaker = _derive_dc_odd(bookmaker_odds_for_match, label)
         if cote_bookmaker and 1.01 <= cote_bookmaker <= 10.0:
             cote = cote_bookmaker
         else:
