@@ -63,6 +63,28 @@ GOAL_API_LEAGUES = {
     "AFCON_Q": "cmr77dvhg001srx060axumqos",    # Qualifications CAN
 }
 
+# The Odds API — sport_key par ligue (noms exacts de ta DB)
+ODDS_SPORT_KEYS = {
+    # === Priority leagues (8/8 couvertes) ===
+    "Premier League":        "soccer_epl",
+    "La Liga":               "soccer_spain_la_liga",
+    "Serie A":               "soccer_italy_serie_a",
+    "Bundesliga":            "soccer_germany_bundesliga",
+    "Ligue 1":               "soccer_france_ligue_one",
+    "Champions League":      "soccer_uefa_champs_league",
+    "Eredivisie":            "soccer_netherlands_eredivisie",
+    "Saudi Pro League":      "soccer_saudi_arabia_pro_league",
+    # === Ligues FC additionnelles ===
+    "Championship":          "soccer_efl_champ",
+    "2. Bundesliga":         "soccer_germany_bundesliga2",
+    "Serie B":               "soccer_italy_serie_b",
+    "Ligue 2":               "soccer_france_ligue_two",
+    "LaLiga2":               "soccer_spain_segunda_division",
+    # === Zafronix ===
+    "Europa League":         "soccer_uefa_europa_league",
+    "UEFA Nations League":   "soccer_uefa_nations_league",
+}
+
 BASE_URL = "https://api.football-data.org/v4"
 HEADERS = {"X-Auth-Token": API_KEY or ""}
 # Configuration de la base de données
@@ -237,6 +259,8 @@ async def lifespan(app: FastAPI):
     scheduler.add_job(daily_pipeline, "cron", hour=12, minute=0)
     scheduler.add_job(flag_scheduled_fallbacks_job, "cron", hour=12, minute=15)
     scheduler.add_job(sync_recent_days, "cron", hour=4, minute=0, kwargs={"days_back": 30})
+    # ✅ Sync bookmaker odds (1x/jour, après le daily_pipeline de 6h)
+    scheduler.add_job(sync_bookmaker_odds, "cron", hour=7, minute=0, kwargs={"days_ahead": 3})
     scheduler.start()
     asyncio.create_task(daily_pipeline())
     yield
@@ -336,6 +360,19 @@ def init_db():
     c.execute("ALTER TABLE matches ADD COLUMN IF NOT EXISTS xg_home_real DOUBLE PRECISION")
     c.execute("ALTER TABLE matches ADD COLUMN IF NOT EXISTS xg_away_real DOUBLE PRECISION")
     c.execute("ALTER TABLE matches ADD COLUMN IF NOT EXISTS source_primary TEXT")
+    # ✅ Table pour les cotes bookmaker (API-Football)
+    c.execute("""
+        CREATE TABLE IF NOT EXISTS bookmaker_odds (
+            match_id BIGINT NOT NULL,
+            bookmaker TEXT NOT NULL,
+            market TEXT NOT NULL,
+            cote_bookmaker DOUBLE PRECISION,
+            fetched_at TIMESTAMP DEFAULT NOW(),
+            PRIMARY KEY (match_id, bookmaker, market)
+        )
+    """)
+    c.execute("CREATE INDEX IF NOT EXISTS idx_bookmaker_odds_match ON bookmaker_odds(match_id)")
+    c.execute("CREATE INDEX IF NOT EXISTS idx_bookmaker_odds_fetched ON bookmaker_odds(fetched_at DESC)")
 
     c.execute("""
         CREATE TABLE IF NOT EXISTS tickets_history (
@@ -1149,6 +1186,304 @@ def convert_goal_api_to_internal(fixtures: list, league_code: str, league_name: 
             
     return converted
 
+# ===== BOOKMAKER ODDS (The Odds API) =====
+
+def _norm_team_name(s: str) -> str:
+    """Normalise un nom d'équipe pour matching (Odds API vs DB)."""
+    if not s:
+        return ""
+    n = s.lower().strip()
+    # Retire suffixes/prefixes courants
+    for prefix in ["fc ", "ac ", "as ", "sc ", "cf ", "rc ", "cd ", "ca ", "us ", "ssc ", "ss "]:
+        if n.startswith(prefix):
+            n = n[len(prefix):]
+    for suffix in [" fc", " ac", " sc", " cf", " rc", " cd", " ca", " afc", " ssc", " ss"]:
+        if n.endswith(suffix):
+            n = n[:-len(suffix)]
+    return n.replace(" ", "").replace("-", "").replace(".", "").replace("'", "").strip()
+
+
+async def _fetch_odds_api_events(sport_key: str) -> list:
+    """Récupère les événements à venir pour un sport (GRATUIT — 0 crédit)."""
+    if not ODDS_API_KEY:
+        return []
+    try:
+        async with httpx.AsyncClient(timeout=20) as client:
+            r = await client.get(
+                f"{ODDS_API_BASE}/sports/{sport_key}/events",
+                params={"apiKey": ODDS_API_KEY}
+            )
+            if r.status_code != 200:
+                print(f"  ⚠️ odds events {sport_key}: HTTP {r.status_code}")
+                return []
+            return r.json()
+    except Exception as e:
+        print(f"  ⚠️ odds events {sport_key}: {e}")
+        return []
+
+
+async def _fetch_odds_api_match(sport_key: str, event_id: str) -> dict:
+    """Récupère les cotes d'un événement (PAYANT — 2 crédits pour h2h+totals)."""
+    if not ODDS_API_KEY:
+        return {}
+    try:
+        async with httpx.AsyncClient(timeout=20) as client:
+            r = await client.get(
+                f"{ODDS_API_BASE}/sports/{sport_key}/events/{event_id}/odds",
+                params={
+                    "apiKey": ODDS_API_KEY,
+                    "regions": "eu",
+                    "markets": "h2h,totals",
+                    "oddsFormat": "decimal",
+                }
+            )
+            if r.status_code != 200:
+                return {}
+            # Log du quota restant
+            rem = r.headers.get("x-requests-remaining")
+            if rem:
+                print(f"    Quota restant: {rem}")
+            return r.json()
+    except Exception as e:
+        print(f"  ⚠️ odds match {event_id}: {e}")
+        return {}
+
+
+def _map_odds_api_outcome(market_key: str, outcome: dict, home: str, away: str) -> str:
+    """Mappe un outcome The Odds API vers notre clé interne."""
+    name = (outcome.get("name") or "").strip()
+    point = outcome.get("point")
+
+    if market_key == "h2h":
+        if name.lower() == home.lower():
+            return "1"
+        if name.lower() == away.lower():
+            return "2"
+        if name.lower() == "draw":
+            return "X"
+
+    if market_key == "totals" and point is not None:
+        line = str(point).replace(".0", "")
+        if name.lower() == "over":
+            return f"+{line}"
+        if name.lower() == "under":
+            return f"-{line}"
+
+    if market_key == "spreads" and point is not None:
+        # Handicap — à mapper si tu veux l'utiliser
+        pass
+
+    return None
+
+
+def _get_bookmaker_odd(match_id: int, market: str) -> float:
+    """Récupère la cote bookmaker depuis la table (None si absente)."""
+    conn = db(); c = conn.cursor()
+    c.execute("""
+        SELECT cote_bookmaker FROM bookmaker_odds
+        WHERE match_id = %s AND market = %s
+        ORDER BY fetched_at DESC LIMIT 1
+    """, (match_id, market))
+    row = c.fetchone()
+    c.close(); conn.close()
+    return float(row["cote_bookmaker"]) if row and row["cote_bookmaker"] else None
+
+
+def proba_to_bookmaker_odd(proba: float, margin: float = 0.05) -> float:
+    """Convertit une probabilité en cote bookmaker avec marge (fallback)."""
+    if not proba or proba <= 0:
+        return 1.01
+    return round(1.0 / (proba * (1 + margin)), 2)
+
+
+async def sync_bookmaker_odds(days_ahead: int = 3):
+    """
+    Récupère les cotes bookmaker via The Odds API.
+    Stratégie : /events (gratuit) d'abord → /odds (payant) seulement si match en DB.
+    """
+    if not ODDS_API_KEY:
+        print("  ⚠️ Pas de clé ODDS_API_KEY → skip")
+        return
+
+    today = date.today()
+    date_to = (today + timedelta(days=days_ahead)).isoformat()
+
+    # 1. Charge les matchs SCHEDULED/TIMED à venir, groupés par ligue
+    conn = db(); c = conn.cursor()
+    c.execute("""
+        SELECT id, home, away, league, SUBSTRING(kickoff, 1, 10) as day
+        FROM matches
+        WHERE status IN ('SCHEDULED', 'TIMED')
+          AND SUBSTRING(kickoff, 1, 10) BETWEEN %s AND %s
+        ORDER BY kickoff ASC
+    """, (today.isoformat(), date_to))
+    db_matches = c.fetchall()
+    c.close(); conn.close()
+
+    if not db_matches:
+        print("  Aucun match à venir")
+        return
+
+    # 2. Filtre : ne garde que les ligues couvertes
+    matches_by_league = {}
+    for m in db_matches:
+        lg = m["league"]
+        if lg not in ODDS_SPORT_KEYS:
+            continue  # ligue non couverte → skip (fallback marge plus tard)
+        matches_by_league.setdefault(lg, []).append(m)
+
+    print(f"  {len(matches_by_league)} ligues couvertes / {len(db_matches)} matchs")
+    if not matches_by_league:
+        return
+
+    total_odds = 0
+    credits_used = 0
+
+    async with httpx.AsyncClient(timeout=20) as client:
+        for league_name, league_matches in matches_by_league.items():
+            sport_key = ODDS_SPORT_KEYS[league_name]
+
+            # 3. Appel /events (GRATUIT) pour voir les matchs disponibles
+            try:
+                r = await client.get(
+                    f"{ODDS_API_BASE}/sports/{sport_key}/events",
+                    params={"apiKey": ODDS_API_KEY}
+                )
+                if r.status_code != 200:
+                    print(f"  ⚠️ events {sport_key}: HTTP {r.status_code}")
+                    continue
+                events = r.json()
+            except Exception as e:
+                print(f"  ⚠️ events {sport_key}: {e}")
+                continue
+
+            if not events:
+                print(f"  {sport_key}: aucun event à venir")
+                continue
+
+            # 4. Matching DB ↔ Events par (home_norm, away_norm, date)
+            # On construit un index des events par date pour matcher efficacement
+            events_by_day = {}
+            for ev in events:
+                ev_day = (ev.get("commence_time") or "")[:10]
+                events_by_day.setdefault(ev_day, []).append(ev)
+
+            matched_events = []  # (match_db, event)
+            for m in league_matches:
+                db_home = _norm_team_name(m["home"])
+                db_away = _norm_team_name(m["away"])
+                candidates = events_by_day.get(m["day"], [])
+                for ev in candidates:
+                    ev_home = _norm_team_name(ev.get("home_team", ""))
+                    ev_away = _norm_team_name(ev.get("away_team", ""))
+                    # Match exact normalisé OU match par inclusion (home ET away)
+                    if (db_home == ev_home and db_away == ev_away) or \
+                       (db_home in ev_home or ev_home in db_home) and \
+                       (db_away in ev_away or ev_away in db_away):
+                        matched_events.append((m, ev))
+                        break
+
+            if not matched_events:
+                print(f"  {sport_key}: 0 match DB↔Events")
+                continue
+
+            print(f"  {sport_key}: {len(matched_events)} matchs à fetcher")
+
+            # 5. Pour chaque match matche, appel /odds (PAYANT — 2 crédits)
+            for m, ev in matched_events:
+                event_id = ev.get("id")
+                if not event_id:
+                    continue
+
+                try:
+                    r = await client.get(
+                        f"{ODDS_API_BASE}/sports/{sport_key}/events/{event_id}/odds",
+                        params={
+                            "apiKey": ODDS_API_KEY,
+                            "regions": "eu",
+                            "markets": "h2h,totals",
+                            "oddsFormat": "decimal",
+                        }
+                    )
+                    if r.status_code != 200:
+                        continue
+                    credits_used += 2  # h2h + totals × 1 région
+
+                    rem = r.headers.get("x-requests-remaining")
+                    if rem:
+                        print(f"    {m['home']} vs {m['away']} → quota restant: {rem}")
+
+                    ev_odds = r.json()
+                    for bm in ev_odds.get("bookmakers", []):
+                        bm_key = (bm.get("key") or "").lower()
+                        for mk in bm.get("markets", []):
+                            mk_key = mk.get("key")
+                            for out in mk.get("outcomes", []):
+                                internal_market = _map_odds_api_outcome(
+                                    mk_key, out, ev.get("home_team", ""), ev.get("away_team", "")
+                                )
+                                if not internal_market:
+                                    continue
+                                price = out.get("price")
+                                if price is None:
+                                    continue
+                                conn = db(); c = conn.cursor()
+                                c.execute("""
+                                    INSERT INTO bookmaker_odds 
+                                    (match_id, bookmaker, market, cote_bookmaker, fetched_at)
+                                    VALUES (%s, %s, %s, %s, NOW())
+                                    ON CONFLICT (match_id, bookmaker, market) DO UPDATE SET
+                                        cote_bookmaker = EXCLUDED.cote_bookmaker,
+                                        fetched_at = EXCLUDED.fetched_at
+                                """, (m["id"], bm_key, internal_market, float(price)))
+                                conn.commit(); c.close(); conn.close()
+                                total_odds += 1
+
+                except Exception as e:
+                    print(f"    odds {event_id}: {e}")
+                await asyncio.sleep(0.2)
+
+            await asyncio.sleep(0.5)
+
+    print(f"=== Sync odds terminé : {total_odds} cotes stockées, ~{credits_used} crédits ===")
+    
+def _map_api_bet_to_market(bet_id: int, bet_name: str, value: str) -> str:
+    """Mappe un bet API-Football vers notre clé de marché interne.
+    Retourne None si non mappé."""
+    name = (bet_name or "").lower()
+    val = (value or "").lower().strip()
+
+    # 1X2 (Match Winner) — bet_id classique = 1
+    if "match winner" in name or bet_id == 1:
+        if val in ("home", "1"): return "1"
+        if val in ("draw", "x"): return "X"
+        if val in ("away", "2"): return "2"
+
+    # BTTS
+    if "both teams score" in name or "btts" in name:
+        if val == "yes": return "BTTS"
+
+    # Over/Under 2.5
+    if "over/under" in name and "2.5" in val:
+        if "over" in val: return "+2.5"
+        if "under" in val: return "-2.5"
+
+    # Over/Under 3.5
+    if "over/under" in name and "3.5" in val:
+        if "under" in val: return "-3.5"
+
+    # Over 1.5
+    if "over/under" in name and "1.5" in val:
+        if "over" in val: return "+1.5"
+
+    # Double Chance
+    if "double chance" in name:
+        if val == "home/draw" or val == "1x": return "1X"
+        if val == "home/away" or val == "12": return "12"
+        if val == "draw/away" or val == "x2": return "X2"
+
+    return None  # non mappé → ignoré
+
 # ===== PIPELINE =====
 
 async def fetch_competition_matches(code: str, date_from: str, date_to: str):
@@ -1269,6 +1604,21 @@ async def fetch_zafronix_nations_league(season: int, date_from: str, date_to: st
             filtered.append(ev)
     print(f"Zafronix Nations League : {len(events)} matchs recus, {len(filtered)} dans la fenetre")
     return filtered
+
+async def sync_bookmaker_odds(match_ids: list[int]):
+    """Récupère les cotes pré-match pour une liste de matchs API-Football."""
+    # 1. Récupère les IDs de bookmakers (cache 24h)
+    bookmakers = await _get_bookmaker_ids()  # dict {'1xbet': 3, 'bet365': 8, ...}
+    
+    # 2. Pour chaque match, appelle /odds avec filtre bookmaker
+    for match_id in match_ids:
+        for bm_name, bm_id in bookmakers.items():
+            r = await client.get(
+                f"{API_FOOTBALL_BASE}/odds",
+                headers={"x-apisports-key": API_KEY},
+                params={"fixture": match_id, "bookmaker": bm_id}
+            )
+            # Parse la réponse et stocke dans bookmaker_odds
                 
 def convert_zafronix_to_internal(events: list, league_code: str, league_name: str) -> list:
     converted = []
@@ -1740,15 +2090,17 @@ async def daily_pipeline():
         conn.close()    # 👈 4. On ferme la connexion
         print(str(inserted) + " matchs enregistres")
         mark_free_access()
-
-        print(str(inserted) + " matchs enregistres")
-        mark_free_access()
         
  # ✅ Sync backward : mettre à jour les statuts des matchs des 3 derniers jours
         try:
             await sync_recent_days(days_back=3)
         except Exception as e:
             print(f"⚠️ sync_recent_days: {e}")
+        # ✅ Sync bookmaker odds (Odds-api)
+        try:
+            await sync_bookmaker_odds(days_ahead=3)
+        except Exception as e:
+            print(f"⚠️ sync_bookmaker_odds: {e}")
     finally:
         _PIPELINE_RUNNING = False
         print("=== Pipeline termine ===")
@@ -2475,7 +2827,15 @@ def _all_picks_for_match(m):
             continue
         if prob < 0.10 or prob > 0.99:
             continue
-        cote = 1.0 / prob
+        # ✅ FIX : cote bookmaker si dispo, sinon fallback avec marge 5%
+        cote_bookmaker = _get_bookmaker_odd(m["id"], label)
+        if cote_bookmaker and 1.01 <= cote_bookmaker <= 10.0:
+            cote = cote_bookmaker
+        else:
+            cote = proba_to_bookmaker_odd(prob, margin=0.05)
+        
+        if cote < 1.01 or cote > 10.0:
+            continue
         if cote < 1.01 or cote > 5.00:
             continue
 
@@ -2528,6 +2888,8 @@ def _all_picks_for_match(m):
             "proba": round(prob, 4),
             "proba_tri": round(prob_for_tri, 4),
             "cote": round(cote, 2),
+            "cote_bookmaker": round(cote_bookmaker, 2) if cote_bookmaker else None,  # ✅ nouvelle clé
+            "value_pct": value_pct,                                                  # ✅ nouvelle clé
             "group": _MARKET_GROUP.get(label, "other"),
             "confidence": m.get("confidence") or 0.5,
             "is_fallback": m.get("is_fallback", 0),
@@ -5474,6 +5836,12 @@ async def admin_sync_recent_days(background_tasks: BackgroundTasks, days: int = 
     background_tasks.add_task(sync_recent_days, days)
     return {"status": "started", "days_back": days}
 
+@app.post("/admin/sync-odds")
+async def admin_sync_odds(background_tasks: BackgroundTasks, days_ahead: int = 3):
+    """Force le sync des cotes bookmaker (The Odds API)."""
+    background_tasks.add_task(sync_bookmaker_odds, days_ahead)
+    return {"status": "started", "days_ahead": days_ahead}
+    
 @app.get("/debug/uecl-vs-bzzoiro")
 async def debug_uecl_vs_bzzoiro():
     """Compare les 36 matchs UECL à 00:00 avec ce que Bzzoiro retourne."""
