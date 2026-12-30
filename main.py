@@ -22,6 +22,12 @@ API_KEY = os.getenv("FOOTBALL_DATA_KEY")
 if not API_KEY:
     print("ATTENTION : FOOTBALL_DATA_KEY n'est pas definie !")
 
+# ===== THE ODDS API CONFIG =====
+ODDS_API_BASE = "https://api.the-odds-api.com/v4"
+ODDS_API_KEY = os.getenv("ODDS_API_KEY")
+if not ODDS_API_KEY:
+    print("⚠️ ATTENTION : ODDS_API_KEY n'est pas définie !")
+
 # ===== FOOTBALL-CHARTS.COM CONFIG =====
 FC_API_KEY = os.getenv("FC_API_KEY")
 FC_BASE_URL = "https://footballcharts-backend.onrender.com/api/v1"
@@ -62,6 +68,7 @@ GOAL_API_LEAGUES = {
     "AFCON": "cmr77dvhf0015rx069i57rsbo",      # Coupe d'Afrique des Nations
     "AFCON_Q": "cmr77dvhg001srx060axumqos",    # Qualifications CAN
 }
+
 
 # The Odds API — sport_key par ligue (noms exacts de ta DB)
 ODDS_SPORT_KEYS = {
