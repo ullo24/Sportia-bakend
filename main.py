@@ -1553,6 +1553,20 @@ async def sync_bookmaker_odds(days_ahead: int = 3, cooldown_hours: int = 48, for
 
     print(f"=== Sync odds terminé : {total_odds} cotes stockées, ~{credits_used} crédits ===")
 
+def _get_last_odds_sync():
+    """Retourne la dernière date de sync réussie (via MAX(fetched_at))."""
+    try:
+        conn = db()
+        try:
+            c = conn.cursor()
+            c.execute("SELECT MAX(fetched_at) as last FROM bookmaker_odds")
+            row = c.fetchone()
+            return row["last"] if row and row["last"] else None
+        finally:
+            conn.close()
+    except Exception:
+        return None
+
 async def sync_btts_odds(days_ahead: int = 3, cooldown_hours: int = 48, force: bool = False):
     """
     Sync BTTS + totals via 2e compte Odds API (Config B).
