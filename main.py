@@ -2973,6 +2973,14 @@ def _get_h2h(team_a: str, team_b: str, before_kickoff: str, limit: int = 5) -> d
     _H2H_CACHE[key] = result
     return result
 
+def _h2h_bonus(h2h, is_home, market):
+    """
+    Bonus H2H — DÉSACTIVÉ.
+    Le signal H2H est désormais intégré dans calc_expected_goals_v2e (blend 30% H2H + 70% xG).
+    Conservée comme no-op pour compatibilité avec les appels existants dans _all_picks_for_match.
+    """
+    return 0
+
 def _all_picks_for_match(m):
     """Un pick par marché, filtres assouplis + garde-fou anti-faux-safes."""
 
