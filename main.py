@@ -751,6 +751,34 @@ def calc_expected_goals_v2e(league_code: str, home_team: str, away_team: str, be
         r = 4.5 / tot
         hx = round(hx * r, 2)
         ax = round(ax * r, 2)
+
+        # ✅ NOUVEAU : ajustement H2H (30% H2H, 70% xG normal)
+    try:
+        h2h = _get_h2h(home_team, away_team, before_date or datetime.now().isoformat(), limit=10)
+        if h2h and h2h["total"] >= 3:
+            H2H_WEIGHT = 0.30
+            
+            # Cap les stats H2H pour éviter les extrêmes (ex: 7-0)
+            h2h_home = min(h2h["avg_home_goals"], 3.5)
+            h2h_away = min(h2h["avg_away_goals"], 3.5)
+            
+            hx = (1 - H2H_WEIGHT) * hx + H2H_WEIGHT * h2h_home
+            ax = (1 - H2H_WEIGHT) * ax + H2H_WEIGHT * h2h_away
+            
+            # Re-cap à 0.6-3.0
+            hx = max(0.6, min(3.0, round(hx, 2)))
+            ax = max(0.6, min(3.0, round(ax, 2)))
+            
+            # Re-cap du total (max 4.5)
+            tot = hx + ax
+            if tot > 4.5:
+                r = 4.5 / tot
+                hx = round(hx * r, 2)
+                ax = round(ax * r, 2)
+    except Exception as e:
+        print(f"⚠️ H2H blend {home_team}-{away_team}: {e}")
+    
+    return hx, ax
         
     return hx, ax
 
@@ -2880,9 +2908,11 @@ def _get_team_form(team_name: str, before_kickoff: str) -> str:
 
 
 def _get_h2h(team_a: str, team_b: str, before_kickoff: str, limit: int = 5) -> dict:
+    """Retourne stats H2H complètes : résultats + stats de buts."""
     key = (tuple(sorted([team_a, team_b])), before_kickoff[:10])
     if key in _H2H_CACHE:
         return _H2H_CACHE[key]
+    
     try:
         conn = db(); c = conn.cursor()
         c.execute("""
@@ -2897,36 +2927,51 @@ def _get_h2h(team_a: str, team_b: str, before_kickoff: str, limit: int = 5) -> d
     except Exception:
         rows = []
     
-    a_wins = draws = b_wins = 0
-    for r in rows:
-        if r["home"] == team_a:
-            if r["home_goals"] > r["away_goals"]: a_wins += 1
-            elif r["home_goals"] == r["away_goals"]: draws += 1
-            else: b_wins += 1
-        else:
-            if r["away_goals"] > r["home_goals"]: a_wins += 1
-            elif r["away_goals"] == r["home_goals"]: draws += 1
-            else: b_wins += 1
+    if not rows:
+        result = {"a_wins": 0, "draws": 0, "b_wins": 0, "total": 0,
+                  "avg_total_goals": 0, "avg_home_goals": 0, "avg_away_goals": 0,
+                  "btts_rate": 0, "over25_rate": 0, "under35_rate": 0}
+        _H2H_CACHE[key] = result
+        return result
     
-    result = {"a_wins": a_wins, "draws": draws, "b_wins": b_wins, "total": len(rows)}
+    total = len(rows)
+    a_wins = draws = b_wins = 0
+    total_goals = 0
+    a_goals_as_home = 0  # buts de team_a quand il joue à domicile
+    b_goals_as_away = 0  # buts de team_b quand il joue à l'extérieur
+    btts_c = over25_c = under35_c = 0
+    
+    for r in rows:
+        hg, ag = r["home_goals"], r["away_goals"]
+        total_goals += hg + ag
+        if hg > 0 and ag > 0: btts_c += 1
+        if hg + ag > 2.5: over25_c += 1
+        if hg + ag < 3.5: under35_c += 1
+        
+        if r["home"] == team_a:
+            if hg > ag: a_wins += 1
+            elif hg == ag: draws += 1
+            else: b_wins += 1
+            a_goals_as_home += hg
+            b_goals_as_away += ag
+        else:
+            if ag > hg: a_wins += 1
+            elif ag == hg: draws += 1
+            else: b_wins += 1
+            b_goals_as_away += ag
+            a_goals_as_home += hg
+    
+    result = {
+        "a_wins": a_wins, "draws": draws, "b_wins": b_wins, "total": total,
+        "avg_total_goals": total_goals / total,
+        "avg_home_goals": a_goals_as_home / total,  # buts de team_a
+        "avg_away_goals": b_goals_as_away / total,  # buts de team_b
+        "btts_rate": btts_c / total,
+        "over25_rate": over25_c / total,
+        "under35_rate": under35_c / total,
+    }
     _H2H_CACHE[key] = result
     return result
-
-
-def _h2h_bonus(h2h: dict, is_home, market: str) -> float:
-    if not h2h or h2h["total"] < 3:
-        return 0
-    total = h2h["total"]
-    a_rate = h2h["a_wins"] / total
-    b_rate = h2h["b_wins"] / total
-    
-    if is_home is True:
-        if market in ("1", "DNB D", "WIN_MT_D"):
-            return 0.03 if a_rate >= 0.6 else (-0.04 if b_rate >= 0.6 else 0)
-    if is_home is False:
-        if market in ("2", "DNB E", "WIN_MT_E"):
-            return 0.03 if b_rate >= 0.6 else (-0.04 if a_rate >= 0.6 else 0)
-    return 0
 
 def _all_picks_for_match(m):
     """Un pick par marché, filtres assouplis + garde-fou anti-faux-safes."""
@@ -3522,17 +3567,23 @@ def _build_all_tickets(all_picks, all_picks_raw=None):
     if all_picks_raw is None:
         print("⚠️ _build_all_tickets: all_picks_raw non fourni, Risky utilise le pool filtré")
         all_picks_raw = list(all_picks)
-    # === SAFE (cascade 4 niveaux) ===
+    # === SAFE ===
     SAFE_MARKETS = {"1X", "12", "X2", "+1.5", "+2.5", "-3.5", "BTTS", "BTTS+2.5"}
-    safe_pool = [p for p in all_picks if p["market"] in SAFE_MARKETS]
+    safe_pool = [
+        p for p in all_picks
+        if p["market"] in SAFE_MARKETS
+        and (p.get("value_pct") is None or p["value_pct"] >= 0)
+    ]
     safe = _build_safe_ticket_cascade(safe_pool)
     safe_ids = {p["match_id"] for p in safe}
-
+    
     # === MEDIUM SHORT ===
     MS_MARKETS = {"1", "X", "2", "1X", "12", "X2", "+1.5", "+2.5", "-2.5", "-3.5"}
     ms_pool = [
         p for p in all_picks
-        if p["match_id"] not in safe_ids and p["market"] in MS_MARKETS
+        if p["match_id"] not in safe_ids
+        and p["market"] in MS_MARKETS
+        and (p.get("value_pct") is None or p["value_pct"] >= 0)
     ]
     medium_short = _build_ticket_optimized(
         ms_pool,
@@ -3543,19 +3594,23 @@ def _build_all_tickets(all_picks, all_picks_raw=None):
         max_fallbacks=0,
     ) or []
     ms_ids = {p["match_id"] for p in medium_short}
+    
     # === MEDIUM LONG (cascade 3 niveaux) ===
     ML_MARKETS = {"-3.5", "BTTS+2.5", "BTTS-3.5", "DNB D", "DNB E",
                   "H-1 D", "H-1 E", "H+1 D", "H+1 E"}
     ml_pool = [
         p for p in all_picks
-        if p["match_id"] not in safe_ids and p["match_id"] not in ms_ids
+        if p["match_id"] not in safe_ids
+        and p["match_id"] not in ms_ids
         and p["market"] in ML_MARKETS
+        and (p.get("value_pct") is None or p["value_pct"] >= 0)
     ]
     medium_long = _build_ml_with_cascade(ml_pool)
     ml_ids = {p["match_id"] for p in medium_long}
     
     # === RISKY BTTS (exclusion granulaire : seulement BTTS déjà utilisés) ===
-    BTTS_MARKETS = ("BTTS", "BTTS+2.5")
+    # === RISKY BTTS ===
+    BTTS_MARKETS = {"BTTS", "BTTS+2.5"}
     btts_used_ids = {
         p["match_id"] for p in (safe + medium_short + medium_long)
         if p["market"] in BTTS_MARKETS
@@ -3564,6 +3619,7 @@ def _build_all_tickets(all_picks, all_picks_raw=None):
         p for p in all_picks_raw
         if p["market"] in BTTS_MARKETS
         and p["match_id"] not in btts_used_ids
+        and (p.get("value_pct") is None or p["value_pct"] >= 0)
     ]
     risky = _build_risky_btts(risky_pool)
     
