@@ -752,31 +752,7 @@ def calc_expected_goals_v2e(league_code: str, home_team: str, away_team: str, be
         hx = round(hx * r, 2)
         ax = round(ax * r, 2)
 
-        # ✅ NOUVEAU : ajustement H2H (30% H2H, 70% xG normal)
-    try:
-        h2h = _get_h2h(home_team, away_team, before_date or datetime.now().isoformat(), limit=10)
-        if h2h and h2h["total"] >= 3:
-            H2H_WEIGHT = 0.30
-            
-            # Cap les stats H2H pour éviter les extrêmes (ex: 7-0)
-            h2h_home = min(h2h["avg_home_goals"], 3.5)
-            h2h_away = min(h2h["avg_away_goals"], 3.5)
-            
-            hx = (1 - H2H_WEIGHT) * hx + H2H_WEIGHT * h2h_home
-            ax = (1 - H2H_WEIGHT) * ax + H2H_WEIGHT * h2h_away
-            
-            # Re-cap à 0.6-3.0
-            hx = max(0.6, min(3.0, round(hx, 2)))
-            ax = max(0.6, min(3.0, round(ax, 2)))
-            
-            # Re-cap du total (max 4.5)
-            tot = hx + ax
-            if tot > 4.5:
-                r = 4.5 / tot
-                hx = round(hx * r, 2)
-                ax = round(ax * r, 2)
-    except Exception as e:
-        print(f"⚠️ H2H blend {home_team}-{away_team}: {e}")
+        
     
     return hx, ax
         
