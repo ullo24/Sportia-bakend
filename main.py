@@ -2958,9 +2958,9 @@ def _get_h2h(team_a: str, team_b: str, before_kickoff: str, limit: int = 5) -> d
             if ag > hg: a_wins += 1
             elif ag == hg: draws += 1
             else: b_wins += 1
-            b_goals_as_away += ag
-            a_goals_as_home += hg
-    
+            a_goals_as_home += ag   # ✅ team_a (à l'extérieur) = ag
+            b_goals_as_away += hg   # ✅ team_b (à domicile) = hg
+            
     result = {
         "a_wins": a_wins, "draws": draws, "b_wins": b_wins, "total": total,
         "avg_total_goals": total_goals / total,
