@@ -3509,31 +3509,33 @@ def _build_all_tickets(all_picks, all_picks_raw=None):
         print("⚠️ _build_all_tickets: all_picks_raw non fourni, Risky utilise le pool filtré")
         all_picks_raw = list(all_picks)
     # === SAFE (cascade 4 niveaux) ===
-    safe = _build_safe_ticket_cascade(all_picks)
+    SAFE_MARKETS = {"1X", "12", "X2", "+1.5", "+2.5", "-3.5", "BTTS", "BTTS+2.5"}
+    safe_pool = [p for p in all_picks if p["market"] in SAFE_MARKETS]
+    safe = _build_safe_ticket_cascade(safe_pool)
     safe_ids = {p["match_id"] for p in safe}
 
     # === MEDIUM SHORT (0 fallback) ===
-    ms_pool = [p for p in all_picks if p["match_id"] not in safe_ids]
-    medium_short = _build_ticket_optimized(
-        ms_pool,
-        target_cote=2.75, min_n=2, max_n=4,
-        min_proba=0.65,
-        max_per_market=2, max_per_group=2, max_per_league=2,
-        min_cote=2.0, max_cote=3.5,
-        max_fallbacks=0,
-    ) or []
+    MS_MARKETS = {"1", "X", "2", "1X", "12", "X2", "+1.5", "+2.5", "-2.5", "-3.5"}
+    ms_pool = [
+        p for p in all_picks
+        if p["match_id"] not in safe_ids and p["market"] in MS_MARKETS
+    ]
+    medium_short = _build_ticket_optimized(ms_pool, ...) or []
     ms_ids = {p["match_id"] for p in medium_short}
 
     # === MEDIUM LONG (cascade 3 niveaux) ===
+    ML_MARKETS = {"-3.5", "BTTS+2.5", "BTTS-3.5", "DNB D", "DNB E",
+                  "H-1 D", "H-1 E", "H+1 D", "H+1 E"}
     ml_pool = [
         p for p in all_picks
         if p["match_id"] not in safe_ids and p["match_id"] not in ms_ids
+        and p["market"] in ML_MARKETS
     ]
     medium_long = _build_ml_with_cascade(ml_pool)
     ml_ids = {p["match_id"] for p in medium_long}
     
     # === RISKY BTTS (exclusion granulaire : seulement BTTS déjà utilisés) ===
-    BTTS_MARKETS = ("BTTS", "BTTS+2.5", "BTTS-3.5")
+    BTTS_MARKETS = ("BTTS", "BTTS+2.5")
     btts_used_ids = {
         p["match_id"] for p in (safe + medium_short + medium_long)
         if p["market"] in BTTS_MARKETS
